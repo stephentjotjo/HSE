@@ -1,0 +1,6 @@
+{
+  "name": "EHS Insight - SHE File & License To Operate",
+  "description": "Enterprise SHE / EHS Dashboard and South Africa Construction Regulations 2014 SHE File License To Operate Compliance Platform",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

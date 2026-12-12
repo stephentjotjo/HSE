@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: thor-iso-esh-compliance
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build
+    startCommand: NODE_ENV=production node server.ts
+    healthCheckPath: /api/health
+    disk:
+      name: thor-iso-data
+      mountPath: /var/data
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: BANK_ENCRYPTION_KEY
+        generateValue: true
+      - key: MASTER_OWNER_EMAIL
+        value: stephentjotjo@gmail.com

@@ -1,0 +1,41 @@
+PROPRIETARY SOFTWARE LICENSE & INTELLECTUAL PROPERTY NOTICE
+======================================================================
+Product       : THOR_ISO ESH Compliance (SHE File & License To Operate)
+Version       : 1.1.0
+Rights Holder : Stephen Tjotjo (Master Owner — stephentjotjo@gmail.com)
+Copyright     : Copyright (c) 2025-2026 Stephen Tjotjo / THOR_ISO ESH Compliance.
+                All Rights Reserved Worldwide.
+
+1. EXCLUSIVE OWNERSHIP
+All source code, compiled binaries, TypeScript/React components, server modules,
+database schemas, cryptographic workflows, South African Construction Regulations
+2014 SHE File templates (122 statutory items), UI layouts, graphics, and trade
+names ("THOR_ISO", "THOR_ISO ESH Compliance") are the exclusive proprietary
+intellectual property of the Rights Holder.
+
+2. APPLICABLE SOUTH AFRICAN LAW
+- Copyright Act 98 of 1978 (Republic of South Africa), including Sections 1, 2(1)(i),
+  11B, and 23-28 governing computer programs and civil/criminal infringement.
+- Cybercrimes Act 19 of 2020 (Sections 2-7: unlawful access, interference with
+  computer programs/data, and credential or code misappropriation).
+- Electronic Communications and Transactions Act 25 of 2002 (ECTA Sec 86-88).
+- Trade Marks Act 194 of 1993 and Common Law Protection against Passing-Off.
+- Counterfeit Goods Act 37 of 1997.
+
+3. APPLICABLE INTERNATIONAL TREATIES & LAW
+- Berne Convention for the Protection of Literary and Artistic Works (181+ states).
+- WIPO Copyright Treaty (WCT) Articles 4, 11 & 12 (computer programs, protection
+  of Technological Protection Measures [TPM] & Rights Management Information [RMI]).
+- WTO TRIPS Agreement Articles 10 & 39 (computer programs & trade secrets).
+- EU Directive 2009/24/EC on the legal protection of computer programs.
+- US Digital Millennium Copyright Act (DMCA, 17 U.S.C. Sec 1201).
+
+4. STRICT PROHIBITIONS
+Unless expressly authorised in writing by the Rights Holder under an active paid
+SaaS subscription agreement:
+- No copying, reproduction, redistribution, resale, white-labeling, sublicensing,
+  or hosting of this codebase or any derivative works.
+- No reverse engineering, decompilation, disassembly, automated scraping, or
+  bypassing of cryptographic licensing, authentication, or technical controls.
+- No removal or alteration of digital rights management metadata, watermarks,
+  or copyright notices (prohibited under WCT Art 12 & DMCA Sec 1202).

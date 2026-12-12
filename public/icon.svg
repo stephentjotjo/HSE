@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="thorBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E242B" />
+      <stop offset="100%" stop-color="#11161C" />
+    </linearGradient>
+    <linearGradient id="thorShield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#58C95C" />
+      <stop offset="100%" stop-color="#3D9A41" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#thorBg)" />
+  <path
+    d="M256 76 L396 132 V246 C396 338 336 410 256 440 C176 410 116 338 116 246 V132 Z"
+    fill="url(#thorShield)"
+  />
+  <path
+    d="M210 258 L244 292 L316 212"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-width="32"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

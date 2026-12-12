@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --ehs-green: #4CAF50;
+    --ehs-green-dark: #388E3C;
+    --ehs-sidebar: #222528;
+    --ehs-sidebar-hover: #2C3034;
+    --ehs-canvas: #F5F5F5;
+    --ehs-card: #FFFFFF;
+    --ehs-border: #E5E7EB;
+  }
+
+  body {
+    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background-color: #F5F5F5;
+    color: #222528;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Plus Jakarta Sans', 'DM Sans', sans-serif;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom thin dark scrollbar for sidebar */
+.sidebar-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.sidebar-scroll::-webkit-scrollbar-track {
+  background: #1B1D1F;
+}
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  background: #3B4045;
+  border-radius: 3px;
+}
