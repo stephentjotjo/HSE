@@ -10,7 +10,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  ShieldCheck,
   Trash2,
   TrendingUp,
   UserCheck,
@@ -28,8 +27,10 @@ import {
   Zap,
   Receipt,
   HardDrive,
+  Clock,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { validateSouthAfricanBankAccount } from '../lib/cardValidation';
 import { SecondaryViews } from '../components/SecondaryViews';
 import { MasterSystemConsole } from '../components/MasterSystemConsole';
 import { BrandLogo } from '../components/BrandLogo';
@@ -111,7 +112,7 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
   // Company filters & two-step delete
   const [companyQuery, setCompanyQuery] = useState('');
   const [companyFilter, setCompanyFilter] = useState<
-    'ALL' | 'ACTIVE' | 'TRIAL' | 'CANCELLED' | 'SUSPENDED'
+    'ALL' | 'ACTIVE' | 'TRIAL' | 'PENDING_PAYMENT' | 'CANCELLED' | 'SUSPENDED'
   >('ALL');
   const [confirmDeleteCompanyId, setConfirmDeleteCompanyId] = useState<string | null>(null);
 
@@ -250,10 +251,25 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
 
   async function handleSaveBankAccount(e: React.FormEvent) {
     e.preventDefault();
-    setBusyId('save-bank');
     setError('');
+    const resolvedBankName = bankName === 'OTHER' ? bankCustomName.trim() : bankName;
+    if (bankAccountNumber.trim() || !data?.ownerBankAccount) {
+      const bankCheck = validateSouthAfricanBankAccount({
+        bankName: resolvedBankName,
+        branchCode: bankBranchCode.trim(),
+        accountNumber: bankAccountNumber.trim(),
+      });
+      if (!bankCheck.valid) {
+        setError(bankCheck.reason || 'Please enter a valid South African settlement bank account.');
+        return;
+      }
+    } else if (!/^\d{6}$/.test(bankBranchCode.trim())) {
+      setError('South African branch / universal routing code must be exactly 6 digits.');
+      return;
+    }
+
+    setBusyId('save-bank');
     try {
-      const resolvedBankName = bankName === 'OTHER' ? bankCustomName.trim() : bankName;
       const res = await apiFetch<{
         ownerBankAccount: OwnerBankAccountSummary;
         settledPendingCount: number;
@@ -284,6 +300,47 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save settlement bank account');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleConfirmTransaction(txId: string) {
+    setBusyId(`tx-${txId}`);
+    setError('');
+    try {
+      const res = await apiFetch<{ message?: string }>(
+        `/api/master/finance/transactions/${txId}/confirm`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      await loadFinance();
+      flashNotice(
+        res.message || 'Payment confirmed. Subscriber company & users are now active.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to confirm payment transaction');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRejectTransaction(txId: string) {
+    setBusyId(`tx-${txId}`);
+    setError('');
+    try {
+      const res = await apiFetch<{ message?: string }>(
+        `/api/master/finance/transactions/${txId}/reject`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: 'EFT/payment funds not received in settlement bank account',
+          }),
+        }
+      );
+      await loadFinance();
+      flashNotice(res.message || 'Payment rejected and transaction marked FAILED.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reject payment transaction');
     } finally {
       setBusyId(null);
     }
@@ -498,6 +555,7 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
     return list.filter((c) => {
       if (companyFilter === 'ACTIVE' && (c.status !== 'ACTIVE' || c.billingStatus === 'TRIAL')) return false;
       if (companyFilter === 'TRIAL' && (c.status !== 'ACTIVE' || c.billingStatus !== 'TRIAL')) return false;
+      if (companyFilter === 'PENDING_PAYMENT' && c.billingStatus !== 'PENDING_PAYMENT') return false;
       if (companyFilter === 'CANCELLED' && c.billingStatus !== 'CANCELLED') return false;
       if (companyFilter === 'SUSPENDED' && c.status !== 'SUSPENDED') return false;
       if (q) {
@@ -510,6 +568,11 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
       return true;
     });
   }, [data, companyQuery, companyFilter]);
+
+  const pendingVerificationTxs = useMemo(
+    () => (data?.billingTransactions || []).filter((t) => t.status === 'PENDING_VERIFICATION'),
+    [data?.billingTransactions]
+  );
 
   const filteredAccounts = useMemo(() => {
     const list = data?.accounts || [];
@@ -548,9 +611,9 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
           <BrandLogo size="xs" />
           <div className="min-w-0">
             <div className="font-display font-semibold text-xs tracking-wide truncate">
-              OWNER FINANCE
+              THOR-ISO
             </div>
-            <div className="text-[10px] text-[#81C784] truncate">THOR_ISO ESH</div>
+            <div className="text-[10px] text-[#81C784] truncate">MASTER FINANCE</div>
           </div>
         </div>
         <button
@@ -749,6 +812,9 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                       </div>
                       <div className="text-[11px] text-neutral-500 mt-1 tabular-nums">
                         {summary.totalCompanies} total ({summary.permanentResidentCompanies} permanent) ·{' '}
+                        {(summary.pendingPaymentCompanies || 0) > 0
+                          ? `${summary.pendingPaymentCompanies} awaiting payment · `
+                          : ''}
                         {summary.suspendedCompanies} suspended · {summary.cancelledCompanies} canceled
                       </div>
                     </div>
@@ -763,14 +829,14 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                         <span className="text-sm font-semibold text-green-700">Active</span>
                       </div>
                       <div className="text-[11px] text-neutral-500 mt-1 tabular-nums">
-                        {summary.adminAccounts} Admins · {summary.contractorAccounts} Service Providers ·{' '}
+                        {summary.adminAccounts} Administrators · {summary.contractorAccounts} Registered Users ·{' '}
                         {summary.suspendedAccounts} suspended
                       </div>
                     </div>
                   </div>
                 )}
 
-                {/* FINANCE OVERVIEW TAB: Bank Settlement Status & Package Revenue Mix */}
+                {/* FINANCE OVERVIEW TAB: Bank Settlement Status, Pending Payment Verifications & Package Revenue Mix */}
                 {activeTab === 'finance' && data && (
                   <div className="space-y-4">
                     {/* Automated Billing & Bank Settlement Quick Strip */}
@@ -791,6 +857,15 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                             ) : (
                               <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
                                 BANK REGISTRATION REQUIRED
+                              </span>
+                            )}
+                            {data.gatewayStatus && data.gatewayStatus.payfastLive ? (
+                              <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                                PAYFAST {data.gatewayStatus.payfastSandbox ? 'SANDBOX' : 'LIVE'} GATEWAY
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
+                                MANUAL EFT VERIFICATION (Set PAYFAST_MERCHANT_ID &amp; PAYFAST_MERCHANT_KEY for instant checkout)
                               </span>
                             )}
                           </div>
@@ -851,6 +926,87 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                       </div>
                     </div>
 
+                    {pendingVerificationTxs.length > 0 && (
+                      <div className="bg-amber-50/90 rounded-md border border-amber-300 shadow-xs overflow-hidden">
+                        <div className="px-4 py-3 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Clock className="w-4 h-4 text-amber-700" />
+                            <div>
+                              <h3 className="text-sm font-semibold text-amber-950">
+                                Pending EFT / Bank Deposit Verifications ({pendingVerificationTxs.length})
+                              </h3>
+                              <p className="text-[11px] text-amber-900">
+                                These accounts remain LOCKED (SUSPENDED) until verified gateway webhook confirmation or your confirmation that funds cleared into your bank account.
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="overflow-x-auto bg-white">
+                          <table className="w-full text-left text-xs border-collapse">
+                            <thead>
+                              <tr className="bg-neutral-50 border-b border-neutral-200 text-neutral-500">
+                                <th className="py-2 px-4 font-semibold">Payment Ref</th>
+                                <th className="py-2 px-3 font-semibold">Company</th>
+                                <th className="py-2 px-3 font-semibold">Package</th>
+                                <th className="py-2 px-3 font-semibold">EFT Proof / Mandate</th>
+                                <th className="py-2 px-3 font-semibold text-right">Amount Due</th>
+                                <th className="py-2 px-4 font-semibold text-right">Master Verification</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-neutral-100">
+                              {pendingVerificationTxs.map((tx) => {
+                                const txBusy = busyId === `tx-${tx.id}`;
+                                return (
+                                  <tr key={tx.id} className="hover:bg-amber-50/40">
+                                    <td className="py-2.5 px-4 font-mono text-[11px] font-semibold text-[#222528]">
+                                      <div>{tx.paymentReference || tx.invoiceNumber}</div>
+                                      <div className="text-[10px] text-neutral-400">{tx.billingDate}</div>
+                                    </td>
+                                    <td className="py-2.5 px-3 font-semibold text-[#222528]">{tx.companyName}</td>
+                                    <td className="py-2.5 px-3 text-neutral-700">{tx.planName}</td>
+                                    <td className="py-2.5 px-3 text-neutral-600">
+                                      <div>{tx.paymentMethodSummary}</div>
+                                      {tx.eftProofReference ? (
+                                        <div className="text-[11px] font-mono font-semibold text-emerald-700">
+                                          EFT Proof: {tx.eftProofReference}
+                                        </div>
+                                      ) : (
+                                        <div className="text-[10px] text-amber-700">
+                                          Awaiting subscriber EFT proof reference
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-bold text-[#222528] tabular-nums">
+                                      {tx.currency}
+                                      {tx.amount.toLocaleString()}
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
+                                      <button
+                                        type="button"
+                                        disabled={txBusy}
+                                        onClick={() => void handleConfirmTransaction(tx.id)}
+                                        className="px-2.5 py-1 rounded bg-[#4CAF50] hover:bg-[#43A047] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                                      >
+                                        {txBusy ? 'Processing...' : 'Confirm Funds & Activate'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={txBusy}
+                                        onClick={() => void handleRejectTransaction(tx.id)}
+                                        className="px-2.5 py-1 rounded border border-red-300 text-red-700 hover:bg-red-50 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                                      >
+                                        Reject
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="bg-white rounded-md border border-[#E5E7EB] shadow-xs overflow-hidden">
                       <div className="px-4 py-3 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
@@ -868,7 +1024,7 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                           <span>Edit Package Prices &amp; Rights</span>
                         </button>
                       </div>
-                      <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-neutral-200">
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-neutral-200">
                         {data.packageBreakdown.map((pkg) => {
                           const fullPlan = data.plans?.find((p) => p.id === pkg.planId);
                           return (
@@ -1319,23 +1475,30 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
 
                     {/* Subscriber Billing Invoices History */}
                     <div className="bg-white rounded-md border border-[#E5E7EB] shadow-xs overflow-hidden">
-                      <div className="px-4 py-3 border-b border-neutral-200 flex items-center gap-2">
-                        <Receipt className="w-4 h-4 text-[#4CAF50]" />
-                        <h3 className="text-sm font-semibold text-[#222528]">
-                          Subscriber Automated Invoices &amp; Collection Events ({data.billingTransactions.length})
-                        </h3>
+                      <div className="px-4 py-3 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Receipt className="w-4 h-4 text-[#4CAF50]" />
+                          <h3 className="text-sm font-semibold text-[#222528]">
+                            Subscriber Automated Invoices &amp; Collection Events ({data.billingTransactions.length})
+                          </h3>
+                        </div>
+                        {pendingVerificationTxs.length > 0 && (
+                          <span className="px-2.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[11px] font-bold">
+                            {pendingVerificationTxs.length} Pending Verification
+                          </span>
+                        )}
                       </div>
                       <div className="overflow-x-auto">
                         <table className="w-full text-left text-xs border-collapse">
                           <thead>
                             <tr className="bg-neutral-50 border-b border-neutral-200 text-neutral-500">
-                              <th className="py-2.5 px-4 font-semibold">Invoice No.</th>
+                              <th className="py-2.5 px-4 font-semibold">Invoice / Ref</th>
                               <th className="py-2.5 px-3 font-semibold">Company</th>
                               <th className="py-2.5 px-3 font-semibold">Package</th>
-                              <th className="py-2.5 px-3 font-semibold">Payment Mandate</th>
+                              <th className="py-2.5 px-3 font-semibold">Payment Mandate &amp; Proof</th>
                               <th className="py-2.5 px-3 font-semibold text-right">Amount</th>
                               <th className="py-2.5 px-3 font-semibold">Status</th>
-                              <th className="py-2.5 px-4 font-semibold text-right">Billing Date</th>
+                              <th className="py-2.5 px-4 font-semibold text-right">Date / Verify</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-neutral-100">
@@ -1346,40 +1509,208 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                                 </td>
                               </tr>
                             ) : (
-                              data.billingTransactions.map((tx) => (
-                                <tr key={tx.id} className="hover:bg-neutral-50/70">
-                                  <td className="py-2.5 px-4 font-mono text-[11px] font-semibold text-[#222528]">
-                                    {tx.invoiceNumber}
+                              data.billingTransactions.map((tx) => {
+                                const txBusy = busyId === `tx-${tx.id}`;
+                                return (
+                                  <tr key={tx.id} className="hover:bg-neutral-50/70">
+                                    <td className="py-2.5 px-4 font-mono text-[11px] font-semibold text-[#222528]">
+                                      <div>{tx.invoiceNumber}</div>
+                                      {tx.paymentReference && (
+                                        <div className="text-[10px] text-neutral-500">{tx.paymentReference}</div>
+                                      )}
+                                    </td>
+                                    <td className="py-2.5 px-3 font-medium text-[#222528]">
+                                      {tx.companyName}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-neutral-600">{tx.planName}</td>
+                                    <td className="py-2.5 px-3 text-neutral-600">
+                                      <div>{tx.paymentMethodSummary}</div>
+                                      {tx.eftProofReference && (
+                                        <div className="text-[10px] font-mono text-emerald-700 font-semibold">
+                                          EFT Proof: {tx.eftProofReference}
+                                        </div>
+                                      )}
+                                      {tx.gatewayTransactionId && (
+                                        <div className="text-[10px] font-mono text-neutral-500">
+                                          Gateway ID: {tx.gatewayTransactionId}
+                                        </div>
+                                      )}
+                                      {tx.reason && (
+                                        <div className="text-[10px] text-red-600">{tx.reason}</div>
+                                      )}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-bold text-[#222528] tabular-nums">
+                                      {tx.currency}
+                                      {tx.amount.toLocaleString()}
+                                    </td>
+                                    <td className="py-2.5 px-3">
+                                      <span
+                                        className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold ${
+                                          tx.status === 'FAILED'
+                                            ? 'bg-red-100 text-red-800'
+                                            : tx.status === 'PENDING_VERIFICATION'
+                                            ? 'bg-amber-100 text-amber-800'
+                                            : 'bg-green-100 text-green-800'
+                                        }`}
+                                      >
+                                        {tx.status === 'TRIAL_CONVERTED'
+                                          ? 'TRIAL CONVERTED'
+                                          : tx.status === 'PENDING_VERIFICATION'
+                                          ? 'PENDING VERIFICATION'
+                                          : tx.status}
+                                      </span>
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right text-neutral-500 tabular-nums whitespace-nowrap">
+                                      <div>{tx.billingDate}</div>
+                                      {tx.status === 'PENDING_VERIFICATION' && (
+                                        <div className="mt-1 inline-flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            disabled={txBusy}
+                                            onClick={() => void handleConfirmTransaction(tx.id)}
+                                            className="px-2 py-0.5 rounded bg-[#4CAF50] hover:bg-[#43A047] text-white text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+                                          >
+                                            {txBusy ? '...' : 'Confirm Paid'}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={txBusy}
+                                            onClick={() => void handleRejectTransaction(tx.id)}
+                                            className="px-2 py-0.5 rounded border border-red-300 text-red-700 hover:bg-red-50 text-[10px] font-semibold cursor-pointer disabled:opacity-60"
+                                          >
+                                            Reject
+                                          </button>
+                                        </div>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Immutable Double-Entry Billing Ledger */}
+                    <div className="bg-white rounded-md border border-[#E5E7EB] shadow-xs overflow-hidden">
+                      <div className="px-4 py-3 border-b border-neutral-200 flex items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-[#222528]">
+                            Immutable Double-Entry Financial Ledger ({data.ledgerEntries?.length || 0})
+                          </h3>
+                          <p className="text-[11px] text-neutral-500">
+                            Append-only PostgreSQL ledger enforced by database triggers (charges, revenue, 15% VAT liability, and settlements).
+                          </p>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto max-h-80">
+                        <table className="w-full text-left text-xs border-collapse">
+                          <thead>
+                            <tr className="bg-neutral-50 border-b border-neutral-200 text-neutral-500">
+                              <th className="py-2 px-4 font-semibold">Group</th>
+                              <th className="py-2 px-3 font-semibold">Account</th>
+                              <th className="py-2 px-3 font-semibold">Entry Type</th>
+                              <th className="py-2 px-3 font-semibold">Direction</th>
+                              <th className="py-2 px-3 font-semibold text-right">Amount</th>
+                              <th className="py-2 px-4 font-semibold">Description</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-neutral-100">
+                            {!data.ledgerEntries || data.ledgerEntries.length === 0 ? (
+                              <tr>
+                                <td colSpan={6} className="py-6 text-center text-neutral-500">
+                                  No ledger entries recorded yet.
+                                </td>
+                              </tr>
+                            ) : (
+                              data.ledgerEntries.map((le) => (
+                                <tr key={le.id} className="hover:bg-neutral-50/70">
+                                  <td className="py-2 px-4 font-mono text-[10px] text-neutral-500">
+                                    {le.entryGroupId.slice(0, 14)}
                                   </td>
-                                  <td className="py-2.5 px-3 font-medium text-[#222528]">
-                                    {tx.companyName}
+                                  <td className="py-2 px-3 font-mono text-[11px] font-semibold text-[#222528]">
+                                    {le.accountCode}
                                   </td>
-                                  <td className="py-2.5 px-3 text-neutral-600">{tx.planName}</td>
-                                  <td className="py-2.5 px-3 text-neutral-600">
-                                    {tx.paymentMethodSummary}
-                                    {tx.reason && (
-                                      <div className="text-[10px] text-red-600">{tx.reason}</div>
-                                    )}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-bold text-[#222528] tabular-nums">
-                                    {tx.currency}
-                                    {tx.amount.toLocaleString()}
-                                  </td>
-                                  <td className="py-2.5 px-3">
+                                  <td className="py-2 px-3 text-neutral-700">{le.entryType}</td>
+                                  <td className="py-2 px-3">
                                     <span
-                                      className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold ${
-                                        tx.status === 'FAILED'
-                                          ? 'bg-red-100 text-red-800'
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                        le.direction === 'DEBIT'
+                                          ? 'bg-blue-100 text-blue-800'
                                           : 'bg-green-100 text-green-800'
                                       }`}
                                     >
-                                      {tx.status === 'TRIAL_CONVERTED'
-                                        ? 'TRIAL CONVERTED'
-                                        : tx.status}
+                                      {le.direction}
                                     </span>
                                   </td>
-                                  <td className="py-2.5 px-4 text-right text-neutral-500 tabular-nums">
-                                    {tx.billingDate}
+                                  <td className="py-2 px-3 text-right font-bold tabular-nums text-[#222528]">
+                                    {le.currency}
+                                    {(le.amountCents / 100).toFixed(2)}
+                                  </td>
+                                  <td className="py-2 px-4 text-neutral-600">{le.description}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* PayFast Webhook Audit Log */}
+                    <div className="bg-white rounded-md border border-[#E5E7EB] shadow-xs overflow-hidden">
+                      <div className="px-4 py-3 border-b border-neutral-200">
+                        <h3 className="text-sm font-semibold text-[#222528]">
+                          PayFast Webhook &amp; ITN Verification Log ({data.webhookEvents?.length || 0})
+                        </h3>
+                      </div>
+                      <div className="overflow-x-auto max-h-72">
+                        <table className="w-full text-left text-xs border-collapse">
+                          <thead>
+                            <tr className="bg-neutral-50 border-b border-neutral-200 text-neutral-500">
+                              <th className="py-2 px-4 font-semibold">Event ID</th>
+                              <th className="py-2 px-3 font-semibold">Payment Ref</th>
+                              <th className="py-2 px-3 font-semibold">Event</th>
+                              <th className="py-2 px-3 font-semibold">Verified</th>
+                              <th className="py-2 px-3 font-semibold">Status</th>
+                              <th className="py-2 px-4 font-semibold text-right">Received</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-neutral-100">
+                            {!data.webhookEvents || data.webhookEvents.length === 0 ? (
+                              <tr>
+                                <td colSpan={6} className="py-6 text-center text-neutral-500">
+                                  No PayFast ITN webhook notifications received yet.
+                                </td>
+                              </tr>
+                            ) : (
+                              data.webhookEvents.map((wh) => (
+                                <tr key={wh.id} className="hover:bg-neutral-50/70">
+                                  <td className="py-2 px-4 font-mono text-[11px] font-semibold">
+                                    {wh.externalEventId}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-[11px]">
+                                    {wh.paymentReference || '—'}
+                                  </td>
+                                  <td className="py-2 px-3">{wh.eventType}</td>
+                                  <td className="py-2 px-3 text-[11px]">
+                                    Sig: {wh.signatureValid ? '✓' : '✕'} · Server: {wh.serverValidated ? '✓' : '✕'}
+                                  </td>
+                                  <td className="py-2 px-3">
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                        wh.processingStatus === 'PROCESSED'
+                                          ? 'bg-green-100 text-green-800'
+                                          : wh.processingStatus === 'REJECTED'
+                                          ? 'bg-red-100 text-red-800'
+                                          : 'bg-neutral-100 text-neutral-700'
+                                      }`}
+                                    >
+                                      {wh.processingStatus}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-4 text-right text-neutral-500 tabular-nums">
+                                    {new Date(wh.receivedAt).toLocaleString()}
                                   </td>
                                 </tr>
                               ))
@@ -1407,7 +1738,7 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-4">
+                      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 pt-4">
                         {(data.plans || []).map((plan) => {
                           const isEditing = editingPlanId === plan.id;
                           return (
@@ -1650,7 +1981,13 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                           value={companyFilter}
                           onChange={(e) =>
                             setCompanyFilter(
-                              e.target.value as 'ALL' | 'ACTIVE' | 'TRIAL' | 'CANCELLED' | 'SUSPENDED'
+                              e.target.value as
+                                | 'ALL'
+                                | 'ACTIVE'
+                                | 'TRIAL'
+                                | 'PENDING_PAYMENT'
+                                | 'CANCELLED'
+                                | 'SUSPENDED'
                             )
                           }
                           className="px-2.5 py-1.5 text-xs border border-neutral-300 rounded bg-white"
@@ -1658,6 +1995,7 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                           <option value="ALL">All Statuses</option>
                           <option value="ACTIVE">Paying Active</option>
                           <option value="TRIAL">14-Day Trial</option>
+                          <option value="PENDING_PAYMENT">Awaiting Payment</option>
                           <option value="CANCELLED">Canceled (Non-Payment)</option>
                           <option value="SUSPENDED">Suspended</option>
                         </select>
@@ -1857,6 +2195,11 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                                           : 'bg-amber-50 border-amber-300 text-amber-800'
                                       }`}
                                     >
+                                      {c.billingStatus === 'PENDING_PAYMENT' && (
+                                        <option value="PENDING_PAYMENT" disabled>
+                                          AWAITING PAYMENT VERIFICATION
+                                        </option>
+                                      )}
                                       <option value="ACTIVE">PAID ACTIVE</option>
                                       <option value="TRIAL">14-DAY TRIAL</option>
                                       <option value="PAST_DUE">PAST DUE</option>
@@ -2015,8 +2358,8 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                           className="px-2.5 py-1.5 text-xs border border-neutral-300 rounded bg-white"
                         >
                           <option value="ALL">All Roles</option>
-                          <option value="ADMIN">Admin</option>
-                          <option value="CONTRACTOR">Service Provider</option>
+                          <option value="ADMIN">Administrator</option>
+                          <option value="CONTRACTOR">Registered User</option>
                         </select>
                         <select
                           value={accountStatusFilter}
@@ -2069,7 +2412,7 @@ export const MasterFinanceFrontend: React.FC<MasterFinanceFrontendProps> = ({
                                     <div className="text-[11px] text-neutral-500">{acct.email}</div>
                                   </td>
                                   <td className="py-3 px-3 font-medium text-neutral-700">
-                                    {acct.role === 'CONTRACTOR' ? 'Service Provider' : 'Admin'}
+                                    {acct.role === 'CONTRACTOR' ? 'Registered User' : 'Administrator'}
                                   </td>
                                   <td className="py-3 px-3">
                                     <div className="font-medium text-[#222528]">{acct.companyName}</div>

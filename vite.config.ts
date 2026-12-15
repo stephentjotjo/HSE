@@ -5,7 +5,42 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const pwaManifest = {
+  id: '/',
+  name: 'THOR_ISO ESH Compliance',
+  short_name: 'THOR_ISO',
+  description: 'Enterprise SHE / EHS Compliance, Safety KPIs & License To Operate platform built for Construction sites.',
+  theme_color: '#4CAF50',
+  background_color: '#11161C',
+  display: 'standalone' as const,
+  orientation: 'any' as const,
+  start_url: '/',
+  scope: '/',
+  categories: ['business', 'productivity', 'utilities'],
+  icons: [
+    {
+      src: '/pwa-192x192.png',
+      sizes: '192x192',
+      type: 'image/png',
+      purpose: 'any',
+    },
+    {
+      src: '/pwa-512x512.png',
+      sizes: '512x512',
+      type: 'image/png',
+      purpose: 'any',
+    },
+    {
+      src: '/pwa-maskable-512x512.png',
+      sizes: '512x512',
+      type: 'image/png',
+      purpose: 'maskable',
+    },
+  ],
+};
+
 export default defineConfig(() => {
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
   return {
     plugins: [
       react(),
@@ -13,39 +48,7 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
-        manifest: {
-          id: '/',
-          name: 'THOR_ISO ESH Compliance',
-          short_name: 'THOR_ISO',
-          description: 'Enterprise SHE / EHS Compliance, Safety KPIs & License To Operate platform built for Construction sites.',
-          theme_color: '#4CAF50',
-          background_color: '#11161C',
-          display: 'standalone',
-          orientation: 'any',
-          start_url: '/',
-          scope: '/',
-          categories: ['business', 'productivity', 'utilities'],
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
+        manifest: pwaManifest,
         workbox: {
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,jpeg,svg,woff,woff2}'],
@@ -86,10 +89,38 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          // vite-plugin-pwa's dev entry calls import.meta.hot.send(), which throws in Vite 8 when hmr is false
+          enabled: !hmrDisabled,
           type: 'module',
         },
       }),
+      ...(hmrDisabled
+        ? [
+            {
+              name: 'pwa-dev-manifest-no-hmr',
+              apply: 'serve' as const,
+              transformIndexHtml(html: string) {
+                if (html.includes('rel="manifest"')) return html;
+                return html.replace('</head>', '  <link rel="manifest" href="/manifest.webmanifest">\n  </head>');
+              },
+              configureServer(server: {
+                middlewares: {
+                  use: (fn: (req: { url?: string }, res: { statusCode: number; setHeader: (k: string, v: string) => void; end: (s: string) => void }, next: () => void) => void) => void;
+                };
+              }) {
+                server.middlewares.use((req, res, next) => {
+                  if (req.url === '/manifest.webmanifest') {
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', 'application/manifest+json');
+                    res.end(JSON.stringify(pwaManifest, null, 2));
+                    return;
+                  }
+                  next();
+                });
+              },
+            },
+          ]
+        : []),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

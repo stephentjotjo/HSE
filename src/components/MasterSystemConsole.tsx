@@ -132,7 +132,7 @@ export const MasterSystemConsole: React.FC<MasterSystemConsoleProps> = ({ onData
     setError('');
     try {
       const stamp = new Date().toISOString().slice(0, 10);
-      const ver = diag?.appVersion || '1.1.0';
+      const ver = diag?.appVersion || '1.2.0';
       await downloadWithAuth(
         '/api/master/system/export',
         `thor_iso_backup_v${ver}_${stamp}.json`

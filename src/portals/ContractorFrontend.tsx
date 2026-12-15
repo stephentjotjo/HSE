@@ -18,11 +18,13 @@ import {
   TrendingUp,
   Cloud,
   RefreshCw,
+  CreditCard,
 } from 'lucide-react';
 import { DashboardView } from '../components/DashboardView';
 import { LaggingLeadingKpiDashboard } from '../components/LaggingLeadingKpiDashboard';
 import { SheFileView } from '../components/SheFileView';
 import { SecondaryViews } from '../components/SecondaryViews';
+import { SubscriptionBillingView } from '../components/SubscriptionBillingView';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { BrandLogo } from '../components/BrandLogo';
 import type { QuickModalType } from '../components/QuickLinkModals';
@@ -36,6 +38,7 @@ export type ContractorRoute =
   | 'leading'
   | 'she-file'
   | 'tasks'
+  | 'billing'
   | 'offline-sync'
   | 'profile'
   | 'help'
@@ -55,6 +58,7 @@ interface ContractorFrontendProps {
   onLogout: () => void;
   onUserUpdated?: (user: UserAccount) => void;
   liveStatus?: 'connected' | 'reconnecting';
+  liveRevision?: number;
   lastSyncAt?: string;
   cloudSync?: CloudSyncProps;
 }
@@ -73,10 +77,12 @@ export const ContractorFrontend: React.FC<ContractorFrontendProps> = ({
   onLogout,
   onUserUpdated,
   liveStatus,
+  liveRevision = 0,
   lastSyncAt,
   cloudSync,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const isIndependentPaid = user.contractorAccessMode === 'INDEPENDENT_PAID';
 
   function handleNav(route: ContractorRoute) {
     onNavigate(route);
@@ -85,7 +91,7 @@ export const ContractorFrontend: React.FC<ContractorFrontendProps> = ({
 
   const headerTitleTablet =
     activeRoute === 'dashboard'
-      ? 'Home — Service Provider'
+      ? 'Home — Registered User'
       : activeRoute === 'kpis'
       ? 'My Safety Key Metrics (Pro)'
       : activeRoute === 'lagging'
@@ -96,13 +102,15 @@ export const ContractorFrontend: React.FC<ContractorFrontendProps> = ({
       ? 'My SHE File — License To Operate'
       : activeRoute === 'tasks'
       ? 'My CAPAs & Work Permits'
+      : activeRoute === 'billing'
+      ? 'Contractor Pro Subscription & Billing'
       : activeRoute === 'offline-sync'
       ? 'Cloud Backup & Crash Recovery'
       : activeRoute === 'admin'
       ? 'Access Denied'
       : activeRoute === 'profile'
       ? 'My Profile'
-      : 'Contractor Help';
+      : 'Registered User Help';
 
   const headerTitlePhone =
     activeRoute === 'dashboard' ? 'Dashboard' : headerTitleTablet;
@@ -117,7 +125,7 @@ export const ContractorFrontend: React.FC<ContractorFrontendProps> = ({
               THOR_ISO ESH
             </div>
             <div className="text-[10px] text-[#81C784] font-semibold truncate">
-              SERVICE PROVIDER
+              REGISTERED USER
             </div>
           </div>
         </div>
@@ -203,6 +211,14 @@ export const ContractorFrontend: React.FC<ContractorFrontendProps> = ({
         <div className="px-4 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
           Account &amp; Backup
         </div>
+        {isIndependentPaid && (
+          <NavBtn
+            icon={CreditCard}
+            label="Packages & Billing"
+            active={activeRoute === 'billing'}
+            onClick={() => handleNav('billing')}
+          />
+        )}
         <NavBtn
           icon={RefreshCw}
           label="Cloud Backup & Recovery"
@@ -226,7 +242,10 @@ export const ContractorFrontend: React.FC<ContractorFrontendProps> = ({
       <div className="border-t border-white/10 p-3.5 bg-[#1B1D1F]">
         <div className="text-xs font-semibold text-white truncate">{user.name}</div>
         <div className="text-[11px] text-amber-300 truncate mt-0.5">
-          CONTRACTOR · {user.companyName}
+          REGISTERED USER · {user.companyName}
+        </div>
+        <div className="text-[10px] text-[#81C784] mt-0.5 truncate">
+          {isIndependentPaid ? 'Independent Contractor Pro' : 'Invited Projects · Free Access'}
         </div>
         <button
           type="button"
@@ -330,7 +349,7 @@ export const ContractorFrontend: React.FC<ContractorFrontendProps> = ({
                   Access Denied
                 </h1>
                 <p className="text-sm text-neutral-600 mb-4">
-                  You are signed into the <strong>Service Provider</strong> ({user.companyName}). Contractors cannot access Admin pages, view other contractors, or approve their own SHE File documents.
+                  You are signed into the <strong>Registered User</strong> portal ({user.companyName}). Registered Users cannot access Administrator pages, view other contractors, or approve their own SHE File documents.
                 </p>
                 <button
                   type="button"
@@ -389,6 +408,14 @@ export const ContractorFrontend: React.FC<ContractorFrontendProps> = ({
               selectedProjectId={selectedProjectId}
               onSelectProject={onSelectProject}
               onDataChanged={onDataChanged}
+            />
+          )}
+
+          {activeRoute === 'billing' && isIndependentPaid && (
+            <SubscriptionBillingView
+              user={user}
+              onDataChanged={onDataChanged}
+              liveRevision={liveRevision}
             />
           )}
 

@@ -12,8 +12,9 @@ import {
   Scale,
   UserPlus,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
 import { apiFetch, setAuthToken } from '../lib/api';
-import { signInWithGooglePopup } from '../lib/firebase';
+import { auth, signInWithGooglePopup } from '../lib/firebase';
 import { PWAInstallButton } from './PWAInstallButton';
 import { LegalTermsModal } from './LegalTermsModal';
 import { SubscriberRegistrationStage } from './SubscriberRegistrationStage';
@@ -34,34 +35,10 @@ interface LoginResponse {
   userHint?: { email: string; name: string };
 }
 
-const ADMIN_PORTAL_ACCOUNTS = [
-  {
-    label: 'Company Admin',
-    email: 'admin@apexconstruct.co.za',
-    password: 'Admin@2026!',
-    icon: Building2,
-  },
-];
-
-const CONTRACTOR_PORTAL_ACCOUNTS = [
-  {
-    label: 'Spark Electrical',
-    email: 'contractor@sparkelec.co.za',
-    password: 'Contractor@2026!',
-    icon: HardHat,
-  },
-  {
-    label: 'Zulu Civils',
-    email: 'bongani@zulucivil.co.za',
-    password: 'Contractor@2026!',
-    icon: HardHat,
-  },
-];
-
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [selectedPortal, setSelectedPortal] = useState<PortalChoice>('ADMIN');
-  const [email, setEmail] = useState('admin@apexconstruct.co.za');
-  const [password, setPassword] = useState('Admin@2026!');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
 
   const [challengeToken, setChallengeToken] = useState<string | null>(null);
   const [challengePortal, setChallengePortal] = useState<PortalChoice>('ADMIN');
@@ -70,25 +47,56 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   );
   const [totpCode, setTotpCode] = useState('');
 
-  // Master Owner secure access & one-time initial password claim state
+  // Private Master Owner access — visible ONLY when verified via the owner's Google session
   const [ownerPanelOpen, setOwnerPanelOpen] = useState(false);
   const [ownerStatus, setOwnerStatus] = useState<{
-    ownerEmail: string;
-    passwordClaimed: boolean;
+    isOwner: boolean;
+    ownerEmail?: string;
+    passwordClaimed?: boolean;
   } | null>(null);
   const [claimEmail, setClaimEmail] = useState('');
   const [claimPassword, setClaimPassword] = useState('');
   const [claimConfirm, setClaimConfirm] = useState('');
 
-  const [entryMode, setEntryMode] = useState<'SIGN_IN' | 'SUBSCRIBE'>('SIGN_IN');
+  const [entryMode, setEntryMode] = useState<'SIGN_IN' | 'SUBSCRIBE'>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const hasPaymentReturn = Boolean(params.get('payment_ref') || params.get('payment_cancelled'));
+    const hasRegClaim = Boolean(sessionStorage.getItem('thor_pending_reg_claim'));
+    const hasBillingReturn = Boolean(sessionStorage.getItem('thor_billing_return_token'));
+    return hasPaymentReturn && hasRegClaim && !hasBillingReturn ? 'SUBSCRIBE' : 'SIGN_IN';
+  });
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [legalOpen, setLegalOpen] = useState(false);
 
   useEffect(() => {
-    void apiFetch<{ ownerEmail: string; passwordClaimed: boolean }>('/api/auth/owner-status')
-      .then((res) => setOwnerStatus(res))
-      .catch(() => undefined);
+    let active = true;
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        if (active) setOwnerStatus(null);
+        return;
+      }
+      try {
+        const idToken = await fbUser.getIdToken();
+        const res = await apiFetch<{
+          isOwner: boolean;
+          ownerEmail?: string;
+          passwordClaimed?: boolean;
+        }>('/api/auth/owner-status', {
+          method: 'POST',
+          body: JSON.stringify({ idToken }),
+        });
+        if (active) {
+          setOwnerStatus(res.isOwner ? res : null);
+        }
+      } catch {
+        if (active) setOwnerStatus(null);
+      }
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   function switchPortal(portal: PortalChoice) {
@@ -97,22 +105,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     setChallengeToken(null);
     setTotpCode('');
     setError('');
-    if (portal === 'ADMIN') {
-      setEmail('admin@apexconstruct.co.za');
-      setPassword('Admin@2026!');
-    } else {
-      setEmail('contractor@sparkelec.co.za');
-      setPassword('Contractor@2026!');
-    }
+    setEmail('');
+    setPassword('');
   }
 
   function openOwnerAccess() {
+    if (!ownerStatus?.isOwner) return;
     setSelectedPortal('ADMIN');
     setOwnerPanelOpen(true);
     setError('');
-    setEmail(ownerStatus?.ownerEmail || '');
+    setEmail(ownerStatus.ownerEmail || '');
     setPassword('');
-    setClaimEmail('');
+    setClaimEmail(ownerStatus.ownerEmail || '');
     setClaimPassword('');
     setClaimConfirm('');
   }
@@ -122,7 +126,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       setAuthToken(null);
       setChallengeToken(null);
       setTotpCode('');
-      setError('Contractor accounts must sign in using Service Provider.');
+      setError('Contractor accounts must sign in using Registered User.');
       return;
     }
 
@@ -198,9 +202,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     }
     setLoading(true);
     try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
       const res = await apiFetch<{ token: string; user: UserAccount }>('/api/auth/owner-claim', {
         method: 'POST',
         body: JSON.stringify({
+          idToken,
           email: claimEmail.trim(),
           password: claimPassword,
         }),
@@ -237,9 +243,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     e.preventDefault();
     void handleLogin(email, password, selectedPortal);
   }
-
-  const quickAccounts =
-    selectedPortal === 'ADMIN' ? ADMIN_PORTAL_ACCOUNTS : CONTRACTOR_PORTAL_ACCOUNTS;
 
   return (
     <div className="min-h-screen relative flex flex-col items-center justify-center p-4 sm:p-6 bg-[#11161C] overflow-hidden">
@@ -495,7 +498,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                     disabled={loading}
                     className="w-full py-2.5 px-4 bg-[#4CAF50] hover:bg-[#43A047] text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-60"
                   >
-                    {loading ? 'Signing in...' : 'Sign In to Owner Finance'}
+                    {loading ? 'Signing in...' : 'Sign In to THOR-ISO'}
                   </button>
                 </form>
               )}
@@ -514,7 +517,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                   }`}
                 >
                   <Building2 className="w-3.5 h-3.5 text-[#4CAF50]" />
-                  <span>Admin</span>
+                  <span>Administrator</span>
                 </button>
                 <button
                   type="button"
@@ -526,13 +529,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                   }`}
                 >
                   <HardHat className="w-3.5 h-3.5" />
-                  <span>Service Provider</span>
+                  <span>Registered User</span>
                 </button>
               </div>
 
               {selectedPortal === 'CONTRACTOR' && (
                 <div className="mb-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
-                  Contractor access is granted by your Company Admin. Sign in using the email registered for you inside the company portal.
+                  Registered User access is granted by your Company Administrator. Sign in using the email registered for you inside the company portal.
                 </div>
               )}
 
@@ -550,6 +553,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                     <input
                       type="email"
                       required
+                      autoComplete="email"
+                      placeholder={
+                        selectedPortal === 'ADMIN' ? 'name@company.co.za' : 'contractor@company.co.za'
+                      }
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       className="w-full pl-9 pr-3 py-2.5 text-sm border border-neutral-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#4CAF50]"
@@ -564,6 +571,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                     <input
                       type="password"
                       required
+                      autoComplete="current-password"
+                      placeholder="Enter your password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="w-full pl-9 pr-3 py-2.5 text-sm border border-neutral-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#4CAF50]"
@@ -591,42 +600,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                 <span>Continue with Google (Cloud Sync)</span>
               </button>
 
-              <div
-                className={`pt-3 border-t border-neutral-200 grid gap-2 ${
-                  quickAccounts.length === 1 ? 'grid-cols-2' : 'grid-cols-2'
-                }`}
-              >
-                {quickAccounts.map((acct) => {
-                  const Icon = acct.icon;
-                  return (
-                    <button
-                      key={acct.email}
-                      type="button"
-                      disabled={loading}
-                      onClick={() => {
-                        setEmail(acct.email);
-                        setPassword(acct.password);
-                        void handleLogin(acct.email, acct.password, selectedPortal);
-                      }}
-                      className="px-2.5 py-2 rounded-lg border border-neutral-200 hover:border-[#4CAF50] hover:bg-neutral-50 transition-colors flex items-center justify-center gap-1.5 text-xs font-medium text-[#222528] cursor-pointer whitespace-nowrap truncate"
-                    >
-                      <Icon className="w-3.5 h-3.5 text-[#4CAF50] shrink-0" />
-                      <span className="truncate">{acct.label}</span>
-                    </button>
-                  );
-                })}
-                {selectedPortal === 'ADMIN' && (
+              {selectedPortal === 'ADMIN' && ownerStatus?.isOwner && (
+                <div className="pt-3 border-t border-neutral-200">
                   <button
                     type="button"
                     disabled={loading}
                     onClick={openOwnerAccess}
-                    className="px-2.5 py-2 rounded-lg border border-neutral-200 hover:border-[#222528] hover:bg-neutral-50 transition-colors flex items-center justify-center gap-1.5 text-xs font-medium text-[#222528] cursor-pointer whitespace-nowrap truncate"
+                    className="w-full px-3 py-2 rounded-lg border border-neutral-300 hover:border-[#222528] hover:bg-neutral-50 transition-colors flex items-center justify-center gap-1.5 text-xs font-semibold text-[#222528] cursor-pointer"
                   >
-                    <ShieldCheck className="w-3.5 h-3.5 text-[#222528] shrink-0" />
-                    <span className="truncate">Owner Finance</span>
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#4CAF50] shrink-0" />
+                    <span>THOR-ISO</span>
                   </button>
-                )}
-              </div>
+                </div>
+              )}
 
               <div className="mt-3 pt-2.5 border-t border-neutral-200 flex flex-wrap items-center justify-between gap-2">
                 <button

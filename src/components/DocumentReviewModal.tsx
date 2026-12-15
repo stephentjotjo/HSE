@@ -136,7 +136,7 @@ export const DocumentReviewModal: React.FC<DocumentReviewModalProps> = ({
       return;
     }
     if (decision === 'REJECT' && !trimmed) {
-      setActionError('Please enter a rejection comment / reason for the Service Provider.');
+      setActionError('Please enter a rejection comment / reason for the Registered User.');
       commentInputRef.current?.focus();
       return;
     }
@@ -180,7 +180,7 @@ export const DocumentReviewModal: React.FC<DocumentReviewModalProps> = ({
         setEffectiveStatus('MISSING');
         setApprovedBy(null);
         setRejectionReason(res.record.rejectionReason || trimmed);
-        setActionNotice('Document rejected with feedback for the Service Provider.');
+        setActionNotice('Document rejected with feedback for the Registered User.');
       } else if (decision === 'REVIEW') {
         setActionNotice('Document marked as reviewed.');
       } else {
@@ -246,7 +246,7 @@ export const DocumentReviewModal: React.FC<DocumentReviewModalProps> = ({
               <div>
                 <div className="text-neutral-500">Submitted By</div>
                 <div className="font-medium text-[#222528] mt-0.5 truncate">
-                  {item.uploadedByName || item.contractorName || 'Service Provider'}
+                  {item.uploadedByName || item.contractorName || 'Registered User'}
                 </div>
               </div>
               <div>

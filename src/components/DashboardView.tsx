@@ -83,8 +83,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           >
             <span>
               {portalMode === 'ADMIN'
-                ? 'My Dashboard (Admin)'
-                : 'My Dashboard (Service Provider)'}
+                ? 'My Dashboard (Administrator)'
+                : 'My Dashboard (Registered User)'}
             </span>
             <ChevronDown className="w-4 h-4 text-neutral-600" />
           </button>

@@ -1,5 +1,5 @@
-export const APP_VERSION = '1.1.0';
-export const SCHEMA_VERSION = 2;
+export const APP_VERSION = '1.3.0';
+export const SCHEMA_VERSION = 3;
 export const MIN_COMPATIBLE_SCHEMA = 1;
 
 export interface VersionReleaseNote {
@@ -10,6 +10,28 @@ export interface VersionReleaseNote {
 }
 
 export const VERSION_HISTORY: VersionReleaseNote[] = [
+  {
+    version: '1.3.0',
+    schemaVersion: 3,
+    releasedAt: '2026-12-14',
+    highlights: [
+      'Cloud SQL PostgreSQL multi-tenant production database with strict company-level RLS isolation & ACID transactions',
+      'PayFast South Africa commercial billing gateway with ITN signature/IP/validate verification, ad-hoc tokenization & duplicate webhook protection',
+      'Permanent append-only billing ledger, sequential VAT (15%) invoices, monthly/annual plans, proration & 7-day grace period dunning',
+      'Independent Contractor optional paid subscription tier alongside free company-invited contractor access',
+    ],
+  },
+  {
+    version: '1.2.0',
+    schemaVersion: 2,
+    releasedAt: '2026-12-13',
+    highlights: [
+      'Real payment gateway & EFT verification with automatic non-payment suspension',
+      'Permanent residence for paid subscriber companies and registered users until Master Owner deletion',
+      'Multi-project Registered User site access and restricted Google-verified Master Owner Finance access',
+      'Updated runtime dependencies, ESLint/TypeScript cleanups, and Express 4/5 SPA routing compatibility',
+    ],
+  },
   {
     version: '1.1.0',
     schemaVersion: 2,

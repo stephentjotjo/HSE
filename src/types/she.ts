@@ -4,14 +4,20 @@ export type UserStatus = 'ACTIVE' | 'SUSPENDED';
 
 export type CompanyStatus = 'ACTIVE' | 'SUSPENDED';
 
-export type SubscriptionPlanId = 'BASIC' | 'STANDARD' | 'UNLIMITED';
+export type SubscriptionPlanId = 'BASIC' | 'STANDARD' | 'UNLIMITED' | 'CONTRACTOR_PRO';
+
+export type BillingInterval = 'MONTHLY' | 'ANNUAL';
+
+export type ContractorAccessMode = 'INVITED_FREE' | 'INDEPENDENT_PAID';
 
 export interface SubscriptionPlanInfo {
   id: SubscriptionPlanId;
   name: string;
+  planScope?: 'COMPANY' | 'CONTRACTOR';
   siteRangeLabel: string;
   maxSites: number | null;
   monthlyPrice: number;
+  annualPrice?: number;
   currency: string;
   description: string;
   features: string[];
@@ -19,7 +25,13 @@ export interface SubscriptionPlanInfo {
 
 export type SheItemStatus = 'MISSING' | 'COMPLETE' | 'EXPIRED' | 'PENDING_APPROVAL';
 
-export type SubscriptionBillingStatus = 'ACTIVE' | 'TRIAL' | 'PAST_DUE' | 'CANCELLED';
+export type SubscriptionBillingStatus =
+  | 'ACTIVE'
+  | 'TRIAL'
+  | 'PAST_DUE'
+  | 'CANCELLED'
+  | 'PENDING_PAYMENT'
+  | 'SUSPENDED';
 
 export interface Company {
   id: string;
@@ -62,6 +74,7 @@ export interface UserAccount {
   name: string;
   email: string;
   role: UserRole;
+  contractorAccessMode?: ContractorAccessMode | null;
   companyId: string;
   companyName: string;
   jobTitle: string;
@@ -152,6 +165,8 @@ export interface SubscriberBillingProfile {
   cardNetwork?: string;
   verificationMethod?: string;
   cardVerificationRef?: string;
+  gatewayProvider?: 'PAYFAST' | 'MANUAL_EFT' | 'PAYSTACK' | 'STRIPE';
+  gatewayVerified?: boolean;
   verifiedAt?: string;
   last4: string;
   expiryMonth: string;
@@ -162,26 +177,118 @@ export interface SubscriberBillingProfile {
   lastBilledAt: string | null;
   mandateReference: string;
   legalConsent?: LegalConsentRecord | null;
-  status: 'ACTIVE' | 'PAUSED' | 'PAST_DUE' | 'CANCELLED';
+  status: 'ACTIVE' | 'PAUSED' | 'PAST_DUE' | 'CANCELLED' | 'PENDING_VERIFICATION';
   updatedAt: string;
 }
 
 export interface BillingTransaction {
   id: string;
+  invoiceId?: string | null;
   invoiceNumber: string;
   companyId: string;
   companyName: string;
   planId: SubscriptionPlanId;
   planName: string;
+  billingInterval?: BillingInterval;
+  purpose?: string;
   amount: number;
   currency: string;
   billingDate: string;
   periodLabel: string;
-  status: 'PAID' | 'FAILED' | 'TRIAL_CONVERTED';
+  status: 'PAID' | 'FAILED' | 'TRIAL_CONVERTED' | 'PENDING_VERIFICATION' | 'REFUNDED';
   paymentMethodSummary: string;
+  paymentReference?: string | null;
+  gatewayProvider?: 'PAYFAST' | 'MANUAL_EFT' | 'PAYSTACK' | 'STRIPE';
+  gatewayTransactionId?: string | null;
+  eftProofReference?: string | null;
+  verifiedByMasterAt?: string | null;
   reason?: string;
   payoutTransferId?: string | null;
   createdAt: string;
+}
+
+export interface SubscriptionRecord {
+  id: string;
+  companyId: string;
+  planId: SubscriptionPlanId;
+  billingInterval: BillingInterval;
+  status: SubscriptionBillingStatus;
+  autoBillingEnabled: boolean;
+  gatewayProvider: 'PAYFAST' | 'MANUAL_EFT';
+  hasGatewayToken: boolean;
+  tokenLast4?: string | null;
+  pendingPlanId?: SubscriptionPlanId | null;
+  pendingInterval?: BillingInterval | null;
+  currentPeriodStart?: string | null;
+  currentPeriodEnd?: string | null;
+  nextBillingDate?: string | null;
+  lastBilledAt?: string | null;
+  gracePeriodEndsAt?: string | null;
+  retryCount: number;
+  nextRetryAt?: string | null;
+  cancelAtPeriodEnd: boolean;
+  canceledAt?: string | null;
+  cancellationReason?: string | null;
+}
+
+export interface InvoiceRecord {
+  id: string;
+  invoiceNumber: string;
+  companyId: string;
+  planId: SubscriptionPlanId;
+  planName: string;
+  billingInterval: BillingInterval;
+  periodStart: string;
+  periodEnd: string;
+  periodLabel: string;
+  subtotalCents: number;
+  vatRatePercent: number;
+  vatCents: number;
+  totalCents: number;
+  currency: string;
+  status: 'OPEN' | 'PAID' | 'FAILED' | 'VOID';
+  dueDate: string;
+  paidAt?: string | null;
+  createdAt: string;
+}
+
+export interface SubscriptionHistoryEntry {
+  id: string;
+  companyId: string;
+  eventType: string;
+  fromPlanId?: string | null;
+  toPlanId?: string | null;
+  fromStatus?: string | null;
+  toStatus?: string | null;
+  actorRole?: string | null;
+  note?: string | null;
+  createdAt: string;
+}
+
+export interface LedgerEntrySummary {
+  id: string;
+  entryGroupId: string;
+  companyId: string;
+  entryType: string;
+  accountCode: string;
+  direction: 'DEBIT' | 'CREDIT';
+  amountCents: number;
+  currency: string;
+  description: string;
+  createdAt: string;
+}
+
+export interface WebhookEventSummary {
+  id: string;
+  provider: string;
+  externalEventId: string;
+  paymentReference?: string | null;
+  eventType: string;
+  signatureValid: boolean;
+  serverValidated: boolean;
+  processingStatus: string;
+  processingNote?: string | null;
+  receivedAt: string;
 }
 
 export interface PayoutTransfer {
@@ -218,6 +325,12 @@ export interface MasterFinanceAccountRow extends UserAccount {
   companyMonthlyPrice: number;
 }
 
+export interface GatewayStatusInfo {
+  payfastLive: boolean;
+  payfastSandbox: boolean;
+  activeProvider: 'PAYFAST' | 'MANUAL_EFT';
+}
+
 export interface MasterFinanceData {
   ownerEmail: string;
   currency: string;
@@ -235,12 +348,14 @@ export interface MasterFinanceData {
     payingCompanies: number;
     trialCompanies: number;
     pastDueCompanies: number;
+    pendingPaymentCompanies?: number;
     totalAccounts: number;
     activeAccounts: number;
     suspendedAccounts: number;
     adminAccounts: number;
     contractorAccounts: number;
   };
+  gatewayStatus?: GatewayStatusInfo;
   payoutSummary: {
     totalCollected: number;
     totalTransferredToBank: number;
@@ -251,6 +366,8 @@ export interface MasterFinanceData {
   ownerBankAccount: OwnerBankAccountSummary | null;
   billingTransactions: BillingTransaction[];
   payoutTransfers: PayoutTransfer[];
+  ledgerEntries?: LedgerEntrySummary[];
+  webhookEvents?: WebhookEventSummary[];
   packageBreakdown: MasterFinancePackageBreakdown[];
   plans: SubscriptionPlanInfo[];
   companies: MasterFinanceCompanyRow[];

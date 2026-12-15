@@ -207,7 +207,7 @@ export async function ensureFirebaseUserDocs(
   const uid = sanitizeId(firebaseUser.uid);
   const email = clampStr(firebaseUser.email || appUser.email, 160, 'unknown@example.com');
   const isBootstrappedAdmin = email.toLowerCase() === 'stephentjotjo@gmail.com';
-  const companyId = sanitizeId(appUser.companyId, 'comp-apex');
+  const companyId = sanitizeId(appUser.companyId, 'comp-subscriber');
   const displayName = clampStr(appUser.name || firebaseUser.displayName || 'Site User', 120, 'User');
   const safeRole: 'MASTER' | 'ADMIN' | 'CONTRACTOR' =
     isBootstrappedAdmin && appUser.role === 'MASTER'
@@ -327,7 +327,7 @@ export async function backupSnapshotToFirestore(
           id,
           name: clampStr(u.name, 120, 'User'),
           role: u.role,
-          companyId: sanitizeId(u.companyId, 'comp-apex'),
+          companyId: sanitizeId(u.companyId, 'comp-subscriber'),
           assignedProjectIds: assigned,
           status: u.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
           ownerId: uid,
@@ -385,7 +385,7 @@ export async function backupSnapshotToFirestore(
         ['projects', pid],
         {
           id: pid,
-          companyId: sanitizeId(p.companyId, 'comp-apex'),
+          companyId: sanitizeId(p.companyId, 'comp-subscriber'),
           name: clampStr(p.name, 180, 'Project'),
           code: clampStr(p.code, 48, pid),
           location: clampStr(p.location, 180, ''),
@@ -456,7 +456,7 @@ export async function backupSnapshotToFirestore(
       ['projects', pid, 'activities', id],
       {
         id,
-        companyId: sanitizeId(act.companyId, 'comp-apex'),
+        companyId: sanitizeId(act.companyId, 'comp-subscriber'),
         projectId: pid,
         type: act.type,
         title: clampStr(act.title, 240, 'Safety Activity'),
@@ -483,7 +483,7 @@ export async function backupSnapshotToFirestore(
       ['projects', pid, 'workHours', id],
       {
         id,
-        companyId: sanitizeId(wh.companyId, 'comp-apex'),
+        companyId: sanitizeId(wh.companyId, 'comp-subscriber'),
         projectId: pid,
         periodLabel: clampStr(wh.periodLabel, 64, 'Dec 2026'),
         hoursWorked: Math.max(1, Number(wh.hoursWorked) || 1),
@@ -509,7 +509,7 @@ export async function backupSnapshotToFirestore(
       ['projects', pid, 'incidents', id],
       {
         id,
-        companyId: sanitizeId(inc.companyId, 'comp-apex'),
+        companyId: sanitizeId(inc.companyId, 'comp-subscriber'),
         projectId: pid,
         category: inc.category,
         title: clampStr(inc.title, 240, 'Incident'),
@@ -538,7 +538,7 @@ export async function backupSnapshotToFirestore(
       ['projects', pid, 'capas', id],
       {
         id,
-        companyId: sanitizeId(c.companyId, 'comp-apex'),
+        companyId: sanitizeId(c.companyId, 'comp-subscriber'),
         projectId: pid,
         title: clampStr(c.title, 240, 'CAPA'),
         source: clampStr(c.source, 120, 'Inspection'),
@@ -609,7 +609,7 @@ export async function backupSnapshotToFirestore(
       ['projects', pid, 'tasks', id],
       {
         id,
-        companyId: sanitizeId(t.companyId, 'comp-apex'),
+        companyId: sanitizeId(t.companyId, 'comp-subscriber'),
         projectId: pid,
         title: clampStr(t.title, 240, 'Task'),
         type: t.type,
@@ -690,7 +690,7 @@ export async function fetchCloudSnapshotFromFirestore(
           name: String(data.name || 'User'),
           email,
           role: data.role as UserAccount['role'],
-          companyId: String(data.companyId || 'comp-apex'),
+          companyId: String(data.companyId || 'comp-subscriber'),
           companyName: '',
           jobTitle: data.role === 'CONTRACTOR' ? 'Site Contractor' : 'EHS Administrator',
           status: data.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
@@ -907,7 +907,7 @@ export async function fetchCloudSnapshotFromFirestore(
 function mapFirestoreProject(docId: string, data: DocumentData): Project {
   return {
     id: String(data.id || docId),
-    companyId: String(data.companyId || 'comp-apex'),
+    companyId: String(data.companyId || 'comp-subscriber'),
     name: String(data.name || ''),
     code: String(data.code || docId),
     location: String(data.location || ''),

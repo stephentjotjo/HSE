@@ -106,6 +106,13 @@ export async function testConnection(): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return;
   }
+  if (
+    !firebaseConfig.projectId ||
+    !firebaseConfig.firestoreDatabaseId ||
+    firebaseConfig.projectId === 'remixed-project-id'
+  ) {
+    return;
+  }
   try {
     await auth.authStateReady();
   } catch {

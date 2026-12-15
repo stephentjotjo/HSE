@@ -24,7 +24,6 @@ import { SHE_SECTIONS } from '../data/sheRequirements';
 import { DocumentReviewModal, type ReviewableSheDocument } from './DocumentReviewModal';
 import type {
   Company,
-  MergedSheItem,
   Project,
   SheRequirementTemplate,
   SubscriptionPlanId,
@@ -89,7 +88,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
 
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
-  const [newUserPassword, setNewUserPassword] = useState('Contractor@2026!');
+  const [newUserPassword, setNewUserPassword] = useState('');
   const [newUserContractorCompany, setNewUserContractorCompany] = useState('');
   const [newUserRole, setNewUserRole] = useState<UserRole>('CONTRACTOR');
   const [newUserCompanyId, setNewUserCompanyId] = useState(user.companyId);
@@ -104,7 +103,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
   const [newCompInd, setNewCompInd] = useState('Construction & Civil Engineering');
   const [newCompAdminName, setNewCompAdminName] = useState('');
   const [newCompAdminEmail, setNewCompAdminEmail] = useState('');
-  const [newCompAdminPassword, setNewCompAdminPassword] = useState('Admin@2026!');
+  const [newCompAdminPassword, setNewCompAdminPassword] = useState('');
   const [newCompPlanId, setNewCompPlanId] = useState<SubscriptionPlanId>('BASIC');
   const [newCompFreeTrial, setNewCompFreeTrial] = useState(true);
   const [compNotice, setCompNotice] = useState('');
@@ -386,6 +385,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
       }
       setNewUserName('');
       setNewUserEmail('');
+      setNewUserPassword('');
       setNewUserContractorCompany('');
       await loadOverview();
       onDataChanged();
@@ -583,7 +583,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
             {`Admin — ${user.companyName}`}
           </h1>
           <p className="text-xs text-neutral-500">
-            Manage projects, allocate requirements, register service providers &amp; companies, and download, review, comment, approve, or reject submitted documents.
+            Manage projects, allocate requirements, register Registered Users &amp; companies, and download, review, comment, approve, or reject submitted documents.
           </p>
         </div>
       </div>
@@ -616,17 +616,13 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
           active={activeTab === 'users'}
           onClick={() => setActiveTab('users')}
         />
-        <TabBtn
-          label={
-            user.role === 'MASTER'
-              ? `Companies (${overview?.companies.length || 0})`
-              : `Register Company (${overview?.companies.length || 0})`
-          }
-          active={activeTab === 'companies'}
-          onClick={() => setActiveTab('companies')}
-        />
         {user.role === 'MASTER' && (
           <>
+            <TabBtn
+              label={`Companies (${overview?.companies.length || 0})`}
+              active={activeTab === 'companies'}
+              onClick={() => setActiveTab('companies')}
+            />
             <TabBtn
               label={`SHE Template (${overview?.templates.length || 0})`}
               active={activeTab === 'templates'}
@@ -641,7 +637,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
         )}
       </div>
 
-      {/* TAB 1: SERVICE PROVIDER DOCUMENT REVIEW, COMMENTS & APPROVALS */}
+      {/* TAB 1: REGISTERED USER DOCUMENT REVIEW, COMMENTS & APPROVALS */}
       {activeTab === 'approvals' && (() => {
         const pendingDocs = overview?.pendingApprovals || [];
         const allSubmittedDocs = overview?.submittedDocuments || pendingDocs;
@@ -652,7 +648,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
             <div className="px-4 py-3 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-[#222528]">
-                  Service Provider Submitted Documents — Review, Comment &amp; Approval
+                  Registered User Submitted Documents — Review, Comment &amp; Approval
                 </h2>
                 <p className="text-[11px] text-neutral-500 mt-0.5">
                   Download, inspect, and post compliance review comments before approving or rejecting submitted evidence.
@@ -688,7 +684,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
               <div className="p-8 text-center text-xs text-neutral-500">
                 {docQueueFilter === 'PENDING'
                   ? 'All pending SHE File submissions have been reviewed. Switch to "All Submitted" to review or comment on completed/earlier documents.'
-                  : 'No Service Provider documents have been submitted yet.'}
+                  : 'No Registered User documents have been submitted yet.'}
               </div>
             ) : (
               <div className="divide-y divide-neutral-100">
@@ -731,7 +727,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                           )}
                         </div>
                         <div className="text-neutral-500">
-                          Project: {item.projectName} · Uploaded by {item.uploadedByName || 'Service Provider'}
+                          Project: {item.projectName} · Uploaded by {item.uploadedByName || 'Registered User'}
                           {item.uploadedAt ? ` on ${item.uploadedAt}` : ''} · File:{' '}
                           <span className="font-medium text-blue-700">
                             {item.fileName || 'No file attached'}
@@ -1390,6 +1386,7 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
                       required={!matchedExistingContractor}
                       minLength={8}
                       type="text"
+                      placeholder="Enter strong temporary password"
                       value={newUserPassword}
                       onChange={(e) => setNewUserPassword(e.target.value)}
                       className="w-full px-3 py-2 border border-neutral-300 rounded font-mono"
@@ -1770,8 +1767,8 @@ export const AdminConsoleView: React.FC<AdminConsoleViewProps> = ({
         );
       })()}
 
-      {/* TAB 4: INSIDE PORTAL COMPANY REGISTRATION (MASTER & ADMIN) */}
-      {activeTab === 'companies' && (
+      {/* TAB 4: INSIDE PORTAL COMPANY REGISTRATION (MASTER ONLY) */}
+      {activeTab === 'companies' && user.role === 'MASTER' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-5 bg-white rounded-md border border-[#E5E7EB] shadow-xs p-4">
             <h2 className="text-sm font-semibold text-[#222528] mb-1 flex items-center gap-2">

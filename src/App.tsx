@@ -74,6 +74,25 @@ export default function App() {
     return unsub;
   }, []);
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const hasPaymentReturn = Boolean(params.get('payment_ref') || params.get('payment_cancelled'));
+    const returnToken = sessionStorage.getItem('thor_billing_return_token');
+    if (!hasPaymentReturn || !returnToken) return;
+
+    sessionStorage.removeItem('thor_billing_return_token');
+    setAuthToken(returnToken);
+    void apiFetch<{ user: UserAccount }>('/api/auth/me')
+      .then((res) => {
+        setUser(res.user);
+        setPortalChoice(res.user.role === 'CONTRACTOR' ? 'CONTRACTOR' : 'ADMIN');
+        setActiveRoute('billing');
+      })
+      .catch(() => {
+        setAuthToken(null);
+      });
+  }, []);
+
   const loadWorkspaceData = useCallback(
     async (projectScopeId: string) => {
       if (!user) return;
@@ -287,6 +306,8 @@ export default function App() {
   }
 
   const isContractorFrontEnd = user.role === 'CONTRACTOR' || portalChoice === 'CONTRACTOR';
+  const isIndependentPaidContractor =
+    user.role === 'CONTRACTOR' && user.contractorAccessMode === 'INDEPENDENT_PAID';
   const contractorSafeRoute: ContractorRoute =
     activeRoute === 'dashboard' ||
     activeRoute === 'kpis' ||
@@ -294,6 +315,7 @@ export default function App() {
     activeRoute === 'leading' ||
     activeRoute === 'she-file' ||
     activeRoute === 'tasks' ||
+    (activeRoute === 'billing' && isIndependentPaidContractor) ||
     activeRoute === 'offline-sync' ||
     activeRoute === 'profile' ||
     activeRoute === 'help' ||
@@ -318,6 +340,7 @@ export default function App() {
           onLogout={handleLogout}
           onUserUpdated={setUser}
           liveStatus={liveStatus}
+          liveRevision={liveRevision}
           lastSyncAt={lastSyncAt}
           cloudSync={cloudSync}
         />
