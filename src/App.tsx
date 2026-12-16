@@ -195,24 +195,34 @@ export default function App() {
     }
   }, [user, selectedProjectId, loadWorkspaceData]);
 
-  // Real-time Server-Sent Events subscription + fallback periodic sync
+  // Real-time Server-Sent Events subscription via short-lived single-use ticket + fallback periodic sync
   useEffect(() => {
     if (!user) return;
     const token = getAuthToken();
     if (!token) return;
 
-    const es = new EventSource(`/api/events/stream?token=${encodeURIComponent(token)}`);
-    es.addEventListener('connected', () => {
-      setLiveStatus('connected');
-    });
-    es.addEventListener('kpi-update', () => {
-      setLiveStatus('connected');
-      setLiveRevision((n) => n + 1);
-      void loadWorkspaceData(selectedProjectId);
-    });
-    es.onerror = () => {
-      setLiveStatus('reconnecting');
-    };
+    let active = true;
+    let es: EventSource | null = null;
+
+    void apiFetch<{ ticket: string }>('/api/events/ticket', { method: 'POST' })
+      .then(({ ticket }) => {
+        if (!active || !ticket) return;
+        es = new EventSource(`/api/events/stream?ticket=${encodeURIComponent(ticket)}`);
+        es.addEventListener('connected', () => {
+          setLiveStatus('connected');
+        });
+        es.addEventListener('kpi-update', () => {
+          setLiveStatus('connected');
+          setLiveRevision((n) => n + 1);
+          void loadWorkspaceData(selectedProjectId);
+        });
+        es.onerror = () => {
+          setLiveStatus('reconnecting');
+        };
+      })
+      .catch(() => {
+        if (active) setLiveStatus('reconnecting');
+      });
 
     const interval = setInterval(() => {
       setLiveRevision((n) => n + 1);
@@ -220,7 +230,8 @@ export default function App() {
     }, 15000);
 
     return () => {
-      es.close();
+      active = false;
+      es?.close();
       clearInterval(interval);
     };
   }, [user, selectedProjectId, loadWorkspaceData]);

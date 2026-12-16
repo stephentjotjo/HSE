@@ -665,6 +665,7 @@ service cloud.firestore {
             isAdmin() ||
             (
               isProjectMember(projectId) &&
+              (existing().authorId == request.auth.uid || existing().contractorId == request.auth.uid) &&
               incoming().status == 'PENDING_APPROVAL' &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'expiryDate', 'fileName', 'fileMime', 'fileSize', 'storedFileId', 'uploadedByName', 'uploadedAt', 'updatedAt'])
             )
@@ -742,8 +743,8 @@ service cloud.firestore {
 
     // 11. System & Site Announcements
     match /announcements/{announcementId} {
-      allow get: if isVerified() && isValidId(announcementId) && existing().level in ['WARNING', 'INFO', 'MODULE'];
-      allow list: if isVerified() && existing().level in ['WARNING', 'INFO', 'MODULE'];
+      allow get: if isVerified() && isValidId(announcementId) && (isAdmin() || existing().level in ['WARNING', 'INFO', 'MODULE']);
+      allow list: if isVerified() && (isAdmin() || existing().level in ['WARNING', 'INFO', 'MODULE']);
       allow create: if isAdmin() &&
         isValidId(announcementId) &&
         isValidAnnouncement(incoming()) &&

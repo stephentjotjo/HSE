@@ -77,16 +77,37 @@ export async function runSanitizedDb<T>(
   }
 }
 
-export async function withTenantTransaction<T>(
-  companyId: string | null,
+export async function withPlatformTransaction<T>(
   operationLabel: string,
   fn: (tx: Parameters<Parameters<AppDatabase['transaction']>[0]>[0]) => Promise<T>
 ): Promise<T> {
   return runSanitizedDb(operationLabel, async (database) => {
     return database.transaction(async (tx) => {
-      if (companyId) {
-        await tx.execute(sql`SELECT set_config('app.current_company_id', ${companyId}, true)`);
-      }
+      await tx.execute(
+        sql`SELECT set_config('app.platform_bypass', 'true', true), set_config('app.current_company_id', '', true)`
+      );
+      return fn(tx);
+    });
+  });
+}
+
+export async function withTenantTransaction<T>(
+  companyId: string,
+  operationLabel: string,
+  fn: (tx: Parameters<Parameters<AppDatabase['transaction']>[0]>[0]) => Promise<T>
+): Promise<T> {
+  const cleanCompanyId = typeof companyId === 'string' ? companyId.trim() : '';
+  if (!cleanCompanyId || cleanCompanyId.length > 128) {
+    throw new DatabaseServiceError(
+      `Tenant transaction "${operationLabel}" requires a valid non-empty companyId.`,
+      400
+    );
+  }
+  return runSanitizedDb(operationLabel, async (database) => {
+    return database.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT set_config('app.platform_bypass', 'false', true), set_config('app.current_company_id', ${cleanCompanyId}, true)`
+      );
       return fn(tx);
     });
   });

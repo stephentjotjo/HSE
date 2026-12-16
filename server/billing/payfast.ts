@@ -215,6 +215,7 @@ export async function validatePayfastItnWithServer(
       'Content-Type': 'application/x-www-form-urlencoded',
     },
     body: paramStringWithoutPassphrase,
+    signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) return false;
   const text = (await res.text()).trim();
@@ -285,7 +286,8 @@ export async function verifyPayfastItn(params: {
 
   // Check 3: Merchant ID & exact ZAR gross amount check
   const merchantMatch =
-    !params.config.merchantId || data.merchant_id === params.config.merchantId;
+    !params.config.merchantId ||
+    data.merchant_id === params.config.merchantId;
   const grossCents = Math.round(Number(data.amount_gross || '0') * 100);
   const amountValid =
     merchantMatch && Number.isFinite(grossCents) && grossCents === params.expectedAmountCents;
@@ -396,6 +398,7 @@ export async function chargePayfastAdhocToken(params: {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: new URLSearchParams(bodyObj).toString(),
+      signal: AbortSignal.timeout(10_000),
     });
     const json = (await res.json()) as {
       code?: number;

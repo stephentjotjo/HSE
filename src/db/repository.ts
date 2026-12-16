@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
-import { db, runSanitizedDb, withTenantTransaction } from './index.ts';
+import { runSanitizedDb, withPlatformTransaction, withTenantTransaction } from './index.ts';
 import {
   activities,
   announcements,
@@ -289,16 +289,16 @@ export function mapCustomerAndSubToBillingProfile(
 // ============================================================================
 
 export async function getUserById(id: string): Promise<ServerUserRecord | null> {
-  return runSanitizedDb('getUserById', async (database) => {
-    const rows = await database.select().from(users).where(eq(users.id, id));
+  return withPlatformTransaction('getUserById', async (tx) => {
+    const rows = await tx.select().from(users).where(eq(users.id, id));
     return rows[0] ? mapUserRow(rows[0]) : null;
   });
 }
 
 export async function getUserByEmail(email: string): Promise<ServerUserRecord | null> {
   const clean = email.trim().toLowerCase();
-  return runSanitizedDb('getUserByEmail', async (database) => {
-    const rows = await database
+  return withPlatformTransaction('getUserByEmail', async (tx) => {
+    const rows = await tx
       .select()
       .from(users)
       .where(sql`LOWER(${users.email}) = ${clean}`);
@@ -307,17 +307,21 @@ export async function getUserByEmail(email: string): Promise<ServerUserRecord | 
 }
 
 export async function getUserByFirebaseUid(uid: string): Promise<ServerUserRecord | null> {
-  return runSanitizedDb('getUserByFirebaseUid', async (database) => {
-    const rows = await database.select().from(users).where(eq(users.firebaseUid, uid));
+  return withPlatformTransaction('getUserByFirebaseUid', async (tx) => {
+    const rows = await tx.select().from(users).where(eq(users.firebaseUid, uid));
     return rows[0] ? mapUserRow(rows[0]) : null;
   });
 }
 
 export async function listUsers(companyId?: string): Promise<ServerUserRecord[]> {
-  return runSanitizedDb('listUsers', async (database) => {
-    const rows = companyId
-      ? await database.select().from(users).where(eq(users.companyId, companyId))
-      : await database.select().from(users);
+  if (companyId) {
+    return withTenantTransaction(companyId, 'listUsers', async (tx) => {
+      const rows = await tx.select().from(users).where(eq(users.companyId, companyId));
+      return rows.map(mapUserRow);
+    });
+  }
+  return withPlatformTransaction('listUsers', async (tx) => {
+    const rows = await tx.select().from(users);
     return rows.map(mapUserRow);
   });
 }
@@ -341,8 +345,8 @@ export async function createUser(input: {
   suspendedReason?: string | null;
   registeredAt?: string | null;
 }): Promise<ServerUserRecord> {
-  return runSanitizedDb('createUser', async (database) => {
-    const [row] = await database
+  return withTenantTransaction(input.companyId, 'createUser', async (tx) => {
+    const [row] = await tx
       .insert(users)
       .values({
         id: input.id,
@@ -395,8 +399,8 @@ export async function updateUser(
     suspendedReason: string | null;
   }>
 ): Promise<ServerUserRecord | null> {
-  return runSanitizedDb('updateUser', async (database) => {
-    const [row] = await database
+  return withPlatformTransaction('updateUser', async (tx) => {
+    const [row] = await tx
       .update(users)
       .set(patch)
       .where(eq(users.id, id))
@@ -406,8 +410,8 @@ export async function updateUser(
 }
 
 export async function bumpUserTokenVersion(id: string): Promise<void> {
-  await runSanitizedDb('bumpUserTokenVersion', async (database) => {
-    await database
+  await withPlatformTransaction('bumpUserTokenVersion', async (tx) => {
+    await tx
       .update(users)
       .set({ tokenVersion: sql`${users.tokenVersion} + 1` })
       .where(eq(users.id, id));
@@ -415,15 +419,14 @@ export async function bumpUserTokenVersion(id: string): Promise<void> {
 }
 
 export async function deleteUserAndCleanup(userId: string): Promise<void> {
-  await runSanitizedDb('deleteUserAndCleanup', async (database) => {
-    await database.transaction(async (tx) => {
-      const targetRows = await tx.select().from(users).where(eq(users.id, userId));
-      const target = targetRows[0];
-      if (!target) return;
+  await withPlatformTransaction('deleteUserAndCleanup', async (tx) => {
+    const targetRows = await tx.select().from(users).where(eq(users.id, userId));
+    const target = targetRows[0];
+    if (!target) return;
 
-      await tx.execute(
-        sql`SELECT set_config('app.current_company_id', ${target.companyId}, true)`
-      );
+    await tx.execute(
+      sql`SELECT set_config('app.platform_bypass', '', true), set_config('app.current_company_id', ${target.companyId}, true)`
+    );
 
       // Remove contractor references from projects
       const compProjects = await tx
@@ -459,7 +462,6 @@ export async function deleteUserAndCleanup(userId: string): Promise<void> {
         .onConflictDoNothing();
 
       await tx.delete(users).where(eq(users.id, userId));
-    });
   });
 }
 
@@ -468,15 +470,15 @@ export async function deleteUserAndCleanup(userId: string): Promise<void> {
 // ============================================================================
 
 export async function listCompanies(): Promise<Company[]> {
-  return runSanitizedDb('listCompanies', async (database) => {
-    const rows = await database.select().from(companies);
+  return withPlatformTransaction('listCompanies', async (tx) => {
+    const rows = await tx.select().from(companies);
     return rows.map(mapCompanyRow);
   });
 }
 
 export async function getCompanyById(id: string): Promise<Company | null> {
-  return runSanitizedDb('getCompanyById', async (database) => {
-    const rows = await database.select().from(companies).where(eq(companies.id, id));
+  return withTenantTransaction(id, 'getCompanyById', async (tx) => {
+    const rows = await tx.select().from(companies).where(eq(companies.id, id));
     return rows[0] ? mapCompanyRow(rows[0]) : null;
   });
 }
@@ -503,8 +505,8 @@ export async function updateCompany(
     autoSuspendedForNonPayment: boolean;
   }>
 ): Promise<Company | null> {
-  return runSanitizedDb('updateCompany', async (database) => {
-    const [row] = await database
+  return withTenantTransaction(id, 'updateCompany', async (tx) => {
+    const [row] = await tx
       .update(companies)
       .set(patch)
       .where(eq(companies.id, id))
@@ -523,6 +525,9 @@ export async function createCompanyAndPrimarySubscriberAtomic(params: {
   billingStatus: SubscriptionBillingStatus;
   companyStatus: CompanyStatus;
   permanentResidence: boolean;
+  trialStartedAt?: string | null;
+  trialEndsAt?: string | null;
+  trialUsed?: boolean;
   userId: string;
   userName: string;
   userEmail: string;
@@ -549,8 +554,7 @@ export async function createCompanyAndPrimarySubscriberAtomic(params: {
   legalConsent: LegalConsentRecord;
   sessionSecret: string;
 }): Promise<{ company: Company; user: ServerUserRecord }> {
-  return runSanitizedDb('createCompanyAndPrimarySubscriberAtomic', async (database) => {
-    return database.transaction(async (tx) => {
+  return withTenantTransaction(params.companyId, 'createCompanyAndPrimarySubscriberAtomic', async (tx) => {
       const now = new Date();
       const nowIso = now.toISOString();
       const todayStr = nowIso.slice(0, 10);
@@ -568,9 +572,9 @@ export async function createCompanyAndPrimarySubscriberAtomic(params: {
           maxSites: params.plan.maxSites,
           monthlyPrice: params.plan.monthlyPrice,
           billingStatus: params.billingStatus,
-          trialStartedAt: null,
-          trialEndsAt: null,
-          trialUsed: false,
+          trialStartedAt: params.trialStartedAt ?? null,
+          trialEndsAt: params.trialEndsAt ?? null,
+          trialUsed: params.trialUsed ?? false,
           registeredByUserId: params.userId,
           permanentResidence: params.permanentResidence,
         })
@@ -633,6 +637,8 @@ export async function createCompanyAndPrimarySubscriberAtomic(params: {
         status: params.billingStatus,
         autoBillingEnabled: true,
         gatewayProvider: params.gatewayProvider,
+        trialEndsAt: params.trialEndsAt ?? null,
+        nextBillingDate: params.trialEndsAt ?? null,
       });
 
       await tx.insert(subscriptionHistory).values({
@@ -648,7 +654,6 @@ export async function createCompanyAndPrimarySubscriberAtomic(params: {
       });
 
       return { company: mapCompanyRow(compRow), user: mapUserRow(userRow) };
-    });
   });
 }
 
@@ -662,8 +667,7 @@ export async function createCompanyOnlyWithSubscription(params: {
   billingInterval?: BillingInterval;
   billingEmail?: string;
 }): Promise<Company> {
-  return runSanitizedDb('createCompanyOnlyWithSubscription', async (database) => {
-    return database.transaction(async (tx) => {
+  return withTenantTransaction(params.companyId, 'createCompanyOnlyWithSubscription', async (tx) => {
       const todayStr = new Date().toISOString().slice(0, 10);
       const [compRow] = await tx
         .insert(companies)
@@ -707,7 +711,6 @@ export async function createCompanyOnlyWithSubscription(params: {
       });
 
       return mapCompanyRow(compRow);
-    });
   });
 }
 
@@ -715,21 +718,21 @@ export async function deleteCompanyIfNoImmutableFinancials(companyId: string): P
   deleted: boolean;
   reason?: string;
 }> {
-  return runSanitizedDb('deleteCompanyIfNoImmutableFinancials', async (database) => {
+  return withTenantTransaction(companyId, 'deleteCompanyIfNoImmutableFinancials', async (tx) => {
     const [invCnt, txCnt, ledCnt, histCnt] = await Promise.all([
-      database
+      tx
         .select({ cnt: sql<number>`count(*)::int` })
         .from(invoices)
         .where(eq(invoices.companyId, companyId)),
-      database
+      tx
         .select({ cnt: sql<number>`count(*)::int` })
         .from(paymentTransactions)
         .where(eq(paymentTransactions.companyId, companyId)),
-      database
+      tx
         .select({ cnt: sql<number>`count(*)::int` })
         .from(ledgerEntries)
         .where(eq(ledgerEntries.companyId, companyId)),
-      database
+      tx
         .select({ cnt: sql<number>`count(*)::int` })
         .from(subscriptionHistory)
         .where(eq(subscriptionHistory.companyId, companyId)),
@@ -749,26 +752,23 @@ export async function deleteCompanyIfNoImmutableFinancials(companyId: string): P
     }
 
     if ((histCnt[0]?.cnt ?? 0) > 0) {
-      // Remove non-financial operational records & deactivate company while keeping immutable subscription history intact
-      await withTenantTransaction(companyId, 'archiveCompanyUsersAndProjects', async (tx) => {
-        await tx
-          .update(companies)
-          .set({
-            status: 'SUSPENDED',
-            billingStatus: 'CANCELLED',
-            canceledAt: new Date().toISOString(),
-            suspensionReason: 'Archived by Master Owner.',
-          })
-          .where(eq(companies.id, companyId));
-        await tx
-          .update(users)
-          .set({
-            status: 'SUSPENDED',
-            tokenVersion: sql`${users.tokenVersion} + 1`,
-            suspendedReason: 'Company archived by Master Owner.',
-          })
-          .where(eq(users.companyId, companyId));
-      });
+      await tx
+        .update(companies)
+        .set({
+          status: 'SUSPENDED',
+          billingStatus: 'CANCELLED',
+          canceledAt: new Date().toISOString(),
+          suspensionReason: 'Archived by Master Owner.',
+        })
+        .where(eq(companies.id, companyId));
+      await tx
+        .update(users)
+        .set({
+          status: 'SUSPENDED',
+          tokenVersion: sql`${users.tokenVersion} + 1`,
+          suspendedReason: 'Company archived by Master Owner.',
+        })
+        .where(eq(users.companyId, companyId));
       return {
         deleted: false,
         reason:
@@ -776,23 +776,21 @@ export async function deleteCompanyIfNoImmutableFinancials(companyId: string): P
       };
     }
 
-    await database.transaction(async (tx) => {
-      const compUsers = await tx
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.companyId, companyId));
-      for (const u of compUsers) {
-        await tx
-          .insert(deletedAuditIds)
-          .values({ id: `del-u-${u.id}`, entityType: 'USER', entityId: u.id })
-          .onConflictDoNothing();
-      }
+    const compUsers = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.companyId, companyId));
+    for (const u of compUsers) {
       await tx
         .insert(deletedAuditIds)
-        .values({ id: `del-c-${companyId}`, entityType: 'COMPANY', entityId: companyId })
+        .values({ id: `del-u-${u.id}`, entityType: 'USER', entityId: u.id })
         .onConflictDoNothing();
-      await tx.delete(companies).where(eq(companies.id, companyId));
-    });
+    }
+    await tx
+      .insert(deletedAuditIds)
+      .values({ id: `del-c-${companyId}`, entityType: 'COMPANY', entityId: companyId })
+      .onConflictDoNothing();
+    await tx.delete(companies).where(eq(companies.id, companyId));
 
     return { deleted: true };
   });
@@ -803,17 +801,21 @@ export async function deleteCompanyIfNoImmutableFinancials(companyId: string): P
 // ============================================================================
 
 export async function listProjects(companyId?: string): Promise<Project[]> {
-  return runSanitizedDb('listProjects', async (database) => {
-    const rows = companyId
-      ? await database.select().from(projects).where(eq(projects.companyId, companyId))
-      : await database.select().from(projects);
+  if (companyId) {
+    return withTenantTransaction(companyId, 'listProjects', async (tx) => {
+      const rows = await tx.select().from(projects).where(eq(projects.companyId, companyId));
+      return rows.map(mapProjectRow);
+    });
+  }
+  return withPlatformTransaction('listProjects', async (tx) => {
+    const rows = await tx.select().from(projects);
     return rows.map(mapProjectRow);
   });
 }
 
 export async function getProjectById(projectId: string): Promise<Project | null> {
-  return runSanitizedDb('getProjectById', async (database) => {
-    const rows = await database.select().from(projects).where(eq(projects.id, projectId));
+  return withPlatformTransaction('getProjectById', async (tx) => {
+    const rows = await tx.select().from(projects).where(eq(projects.id, projectId));
     return rows[0] ? mapProjectRow(rows[0]) : null;
   });
 }
@@ -1021,10 +1023,11 @@ export async function createTemplate(input: SheRequirementTemplate): Promise<She
 
 export async function getAllocationTemplateIds(
   projectId: string,
-  contractorId: string
+  contractorId: string,
+  companyId?: string
 ): Promise<string[] | null> {
-  return runSanitizedDb('getAllocationTemplateIds', async (database) => {
-    const rows = await database
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
+    const rows = await tx
       .select()
       .from(sheAllocations)
       .where(
@@ -1032,7 +1035,10 @@ export async function getAllocationTemplateIds(
       );
     if (rows.length === 0) return null;
     return Array.isArray(rows[0].templateIds) ? rows[0].templateIds : [];
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'getAllocationTemplateIds', fn)
+    : withPlatformTransaction('getAllocationTemplateIds', fn);
 }
 
 export async function saveAllocationTemplateIds(
@@ -1064,7 +1070,7 @@ export async function listSheRecords(filters?: {
   projectIds?: string[];
   contractorId?: string;
 }): Promise<SheComplianceRecord[]> {
-  return runSanitizedDb('listSheRecords', async (database) => {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const conditions = [];
     if (filters?.companyId) conditions.push(eq(sheRecords.companyId, filters.companyId));
     if (filters?.contractorId) conditions.push(eq(sheRecords.contractorId, filters.contractorId));
@@ -1074,18 +1080,21 @@ export async function listSheRecords(filters?: {
 
     const rows =
       conditions.length > 0
-        ? await database
+        ? await tx
             .select()
             .from(sheRecords)
             .where(and(...conditions))
-        : await database.select().from(sheRecords);
+        : await tx.select().from(sheRecords);
     return rows.map(mapSheRecordRow);
-  });
+  };
+  return filters?.companyId
+    ? withTenantTransaction(filters.companyId, 'listSheRecords', fn)
+    : withPlatformTransaction('listSheRecords', fn);
 }
 
 export async function getSheRecordById(id: string): Promise<(SheComplianceRecord & { companyId: string }) | null> {
-  return runSanitizedDb('getSheRecordById', async (database) => {
-    const rows = await database.select().from(sheRecords).where(eq(sheRecords.id, id));
+  return withPlatformTransaction('getSheRecordById', async (tx) => {
+    const rows = await tx.select().from(sheRecords).where(eq(sheRecords.id, id));
     if (!rows[0]) return null;
     return {
       ...mapSheRecordRow(rows[0]),
@@ -1226,10 +1235,10 @@ export async function insertMissingSheRecordWithComment(input: {
 }
 
 export async function listStoredFiles(companyId?: string): Promise<ServerStoredFile[]> {
-  return runSanitizedDb('listStoredFiles', async (database) => {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const rows = companyId
-      ? await database.select().from(storedFiles).where(eq(storedFiles.companyId, companyId))
-      : await database.select().from(storedFiles);
+      ? await tx.select().from(storedFiles).where(eq(storedFiles.companyId, companyId))
+      : await tx.select().from(storedFiles);
     return rows.map((r) => ({
       id: r.id,
       companyId: r.companyId,
@@ -1241,12 +1250,15 @@ export async function listStoredFiles(companyId?: string): Promise<ServerStoredF
       deduplicatedFromId: r.deduplicatedFromId,
       uploadedAt: r.uploadedAt,
     }));
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'listStoredFiles', fn)
+    : withPlatformTransaction('listStoredFiles', fn);
 }
 
 export async function getStoredFileById(id: string): Promise<ServerStoredFile | null> {
-  return runSanitizedDb('getStoredFileById', async (database) => {
-    const rows = await database.select().from(storedFiles).where(eq(storedFiles.id, id));
+  return withPlatformTransaction('getStoredFileById', async (tx) => {
+    const rows = await tx.select().from(storedFiles).where(eq(storedFiles.id, id));
     const r = rows[0];
     if (!r) return null;
     return {
@@ -1263,9 +1275,17 @@ export async function getStoredFileById(id: string): Promise<ServerStoredFile | 
   });
 }
 
-export async function findStoredFileBySha256(sha256: string): Promise<ServerStoredFile | null> {
-  return runSanitizedDb('findStoredFileBySha256', async (database) => {
-    const rows = await database.select().from(storedFiles).where(eq(storedFiles.sha256, sha256));
+export async function findStoredFileBySha256(
+  sha256: string,
+  companyId?: string
+): Promise<ServerStoredFile | null> {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
+    const rows = companyId
+      ? await tx
+          .select()
+          .from(storedFiles)
+          .where(and(eq(storedFiles.sha256, sha256), eq(storedFiles.companyId, companyId)))
+      : await tx.select().from(storedFiles).where(eq(storedFiles.sha256, sha256));
     const r = rows[0];
     if (!r) return null;
     return {
@@ -1279,12 +1299,15 @@ export async function findStoredFileBySha256(sha256: string): Promise<ServerStor
       deduplicatedFromId: r.deduplicatedFromId,
       uploadedAt: r.uploadedAt,
     };
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'findStoredFileBySha256', fn)
+    : withPlatformTransaction('findStoredFileBySha256', fn);
 }
 
 export async function insertStoredFile(input: ServerStoredFile): Promise<ServerStoredFile> {
-  return runSanitizedDb('insertStoredFile', async (database) => {
-    const [r] = await database
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
+    const [r] = await tx
       .insert(storedFiles)
       .values({
         id: input.id,
@@ -1309,7 +1332,10 @@ export async function insertStoredFile(input: ServerStoredFile): Promise<ServerS
       deduplicatedFromId: r.deduplicatedFromId,
       uploadedAt: r.uploadedAt,
     };
-  });
+  };
+  return input.companyId
+    ? withTenantTransaction(input.companyId, 'insertStoredFile', fn)
+    : withPlatformTransaction('insertStoredFile', fn);
 }
 
 // ============================================================================
@@ -1317,10 +1343,10 @@ export async function insertStoredFile(input: ServerStoredFile): Promise<ServerS
 // ============================================================================
 
 export async function listIncidents(companyId?: string): Promise<IncidentRecord[]> {
-  return runSanitizedDb('listIncidents', async (database) => {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const rows = companyId
-      ? await database.select().from(incidents).where(eq(incidents.companyId, companyId))
-      : await database.select().from(incidents);
+      ? await tx.select().from(incidents).where(eq(incidents.companyId, companyId))
+      : await tx.select().from(incidents);
     return rows.map((r) => ({
       id: r.id,
       companyId: r.companyId,
@@ -1334,7 +1360,10 @@ export async function listIncidents(companyId?: string): Promise<IncidentRecord[
       severity: r.severity as IncidentRecord['severity'],
       status: r.status as IncidentRecord['status'],
     }));
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'listIncidents', fn)
+    : withPlatformTransaction('listIncidents', fn);
 }
 
 export async function insertIncident(input: IncidentRecord): Promise<IncidentRecord> {
@@ -1357,10 +1386,10 @@ export async function insertIncident(input: IncidentRecord): Promise<IncidentRec
 }
 
 export async function listCapas(companyId?: string): Promise<CapaRecord[]> {
-  return runSanitizedDb('listCapas', async (database) => {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const rows = companyId
-      ? await database.select().from(capas).where(eq(capas.companyId, companyId))
-      : await database.select().from(capas);
+      ? await tx.select().from(capas).where(eq(capas.companyId, companyId))
+      : await tx.select().from(capas);
     return rows.map((r) => ({
       id: r.id,
       companyId: r.companyId,
@@ -1373,7 +1402,10 @@ export async function listCapas(companyId?: string): Promise<CapaRecord[]> {
       priority: r.priority as CapaRecord['priority'],
       createdAt: r.createdAt,
     }));
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'listCapas', fn)
+    : withPlatformTransaction('listCapas', fn);
 }
 
 export async function insertCapa(input: CapaRecord): Promise<CapaRecord> {
@@ -1422,10 +1454,10 @@ export async function updateCapaStatus(
 }
 
 export async function listWorkHours(companyId?: string): Promise<WorkHoursLog[]> {
-  return runSanitizedDb('listWorkHours', async (database) => {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const rows = companyId
-      ? await database.select().from(workHoursLogs).where(eq(workHoursLogs.companyId, companyId))
-      : await database.select().from(workHoursLogs);
+      ? await tx.select().from(workHoursLogs).where(eq(workHoursLogs.companyId, companyId))
+      : await tx.select().from(workHoursLogs);
     return rows.map((r) => ({
       id: r.id,
       companyId: r.companyId,
@@ -1437,7 +1469,10 @@ export async function listWorkHours(companyId?: string): Promise<WorkHoursLog[]>
       submittedAt: r.submittedAt,
       submittedTime: r.submittedTime ?? undefined,
     }));
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'listWorkHours', fn)
+    : withPlatformTransaction('listWorkHours', fn);
 }
 
 export async function insertWorkHours(input: WorkHoursLog): Promise<WorkHoursLog> {
@@ -1464,10 +1499,10 @@ export async function insertWorkHours(input: WorkHoursLog): Promise<WorkHoursLog
 }
 
 export async function listTasks(companyId?: string): Promise<TaskItem[]> {
-  return runSanitizedDb('listTasks', async (database) => {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const rows = companyId
-      ? await database.select().from(tasks).where(eq(tasks.companyId, companyId))
-      : await database.select().from(tasks);
+      ? await tx.select().from(tasks).where(eq(tasks.companyId, companyId))
+      : await tx.select().from(tasks);
     return rows.map((r) => ({
       id: r.id,
       companyId: r.companyId,
@@ -1478,7 +1513,10 @@ export async function listTasks(companyId?: string): Promise<TaskItem[]> {
       dueDate: r.dueDate,
       status: r.status as TaskItem['status'],
     }));
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'listTasks', fn)
+    : withPlatformTransaction('listTasks', fn);
 }
 
 export async function updateTaskStatus(
@@ -1507,10 +1545,10 @@ export async function updateTaskStatus(
 }
 
 export async function listTrainingStats(companyId?: string): Promise<TrainingStat[]> {
-  return runSanitizedDb('listTrainingStats', async (database) => {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const rows = companyId
-      ? await database.select().from(trainingStats).where(eq(trainingStats.companyId, companyId))
-      : await database.select().from(trainingStats);
+      ? await tx.select().from(trainingStats).where(eq(trainingStats.companyId, companyId))
+      : await tx.select().from(trainingStats);
     return rows.map((r) => ({
       id: r.id,
       companyId: r.companyId,
@@ -1520,14 +1558,17 @@ export async function listTrainingStats(companyId?: string): Promise<TrainingSta
       status: r.status as TrainingStat['status'],
       expiryDate: r.expiryDate,
     }));
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'listTrainingStats', fn)
+    : withPlatformTransaction('listTrainingStats', fn);
 }
 
 export async function listActivities(companyId?: string): Promise<SafetyActivityLog[]> {
-  return runSanitizedDb('listActivities', async (database) => {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const rows = companyId
-      ? await database.select().from(activities).where(eq(activities.companyId, companyId))
-      : await database.select().from(activities);
+      ? await tx.select().from(activities).where(eq(activities.companyId, companyId))
+      : await tx.select().from(activities);
     return rows.map((r) => ({
       id: r.id,
       companyId: r.companyId,
@@ -1540,7 +1581,10 @@ export async function listActivities(companyId?: string): Promise<SafetyActivity
       recordedTime: r.recordedTime ?? undefined,
       scoreOrOutcome: r.scoreOrOutcome,
     }));
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'listActivities', fn)
+    : withPlatformTransaction('listActivities', fn);
 }
 
 export async function insertActivity(input: SafetyActivityLog): Promise<SafetyActivityLog> {
@@ -1567,9 +1611,9 @@ export async function insertActivity(input: SafetyActivityLog): Promise<SafetyAc
   });
 }
 
-export async function listAnnouncements(): Promise<AnnouncementAlert[]> {
-  return runSanitizedDb('listAnnouncements', async (database) => {
-    const rows = await database.select().from(announcements);
+export async function listAnnouncements(companyId?: string): Promise<AnnouncementAlert[]> {
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
+    const rows = await tx.select().from(announcements);
     return rows.map((r) => ({
       id: r.id,
       severity: r.severity as AnnouncementAlert['severity'],
@@ -1578,7 +1622,10 @@ export async function listAnnouncements(): Promise<AnnouncementAlert[]> {
       category: r.category,
       timestampLabel: r.timestampLabel,
     }));
-  });
+  };
+  return companyId
+    ? withTenantTransaction(companyId, 'listAnnouncements', fn)
+    : withPlatformTransaction('listAnnouncements', fn);
 }
 
 export async function getSystemSettings(): Promise<SystemSettings & { lastAutomatedBillingRunAt: string | null }> {
@@ -1746,31 +1793,29 @@ export async function updateSubscriptionPlanDefinition(
     features: string[];
   }
 ): Promise<SubscriptionPlanInfo> {
-  return runSanitizedDb('updateSubscriptionPlanDefinition', async (database) => {
+  return withPlatformTransaction('updateSubscriptionPlanDefinition', async (tx) => {
     const monthlyCents = Math.round(patch.monthlyPrice * 100);
     const annualCents = Math.round((patch.annualPrice ?? patch.monthlyPrice * 10) * 100);
-    await database.transaction(async (tx) => {
-      await tx
-        .update(subscriptionPlans)
-        .set({
-          name: patch.name,
-          siteRangeLabel: patch.siteRangeLabel,
-          maxSites: patch.maxSites,
-          monthlyPriceCents: monthlyCents,
-          annualPriceCents: annualCents,
-          description: patch.description,
-          features: patch.features,
-        })
-        .where(eq(subscriptionPlans.id, planId));
+    await tx
+      .update(subscriptionPlans)
+      .set({
+        name: patch.name,
+        siteRangeLabel: patch.siteRangeLabel,
+        maxSites: patch.maxSites,
+        monthlyPriceCents: monthlyCents,
+        annualPriceCents: annualCents,
+        description: patch.description,
+        features: patch.features,
+      })
+      .where(eq(subscriptionPlans.id, planId));
 
-      await tx
-        .update(companies)
-        .set({
-          maxSites: patch.maxSites,
-          monthlyPrice: Math.round(patch.monthlyPrice),
-        })
-        .where(eq(companies.subscriptionPlan, planId));
-    });
+    await tx
+      .update(companies)
+      .set({
+        maxSites: patch.maxSites,
+        monthlyPrice: Math.round(patch.monthlyPrice),
+      })
+      .where(eq(companies.subscriptionPlan, planId));
 
     const map = await getPlansMapFromDb();
     return map[planId];
@@ -1825,6 +1870,13 @@ export async function upsertCustomerPaymentMandate(params: {
         .where(eq(customers.id, cur.id));
     }
 
+    const subRows = await tx
+      .select()
+      .from(subscriptions)
+      .where(eq(subscriptions.companyId, params.companyId))
+      .limit(1);
+    const curSub = subRows[0];
+
     const subPatch: Record<string, unknown> = {
       gatewayProvider: params.gatewayProvider,
       updatedAt: now,
@@ -1836,6 +1888,21 @@ export async function upsertCustomerPaymentMandate(params: {
       .update(subscriptions)
       .set(subPatch)
       .where(eq(subscriptions.companyId, params.companyId));
+
+    if (curSub && params.bankDetails) {
+      await tx.insert(subscriptionHistory).values({
+        id: `sh-${crypto.randomUUID().slice(0, 8)}`,
+        companyId: params.companyId,
+        subscriptionId: curSub.id,
+        eventType: 'PAYMENT_MANDATE_UPDATED',
+        fromPlanId: curSub.planId,
+        toPlanId: curSub.planId,
+        fromStatus: curSub.status,
+        toStatus: curSub.status,
+        actorRole: 'SUBSCRIBER',
+        note: `Bank mandate updated/re-confirmed (${params.bankDetails.bankName} ${params.bankDetails.accountNumberMasked}) with active AES-256-GCM key.`,
+      });
+    }
   });
 }
 
@@ -1944,8 +2011,8 @@ export async function reactivateCompanySubscription(params: {
 }
 
 export async function getPaymentTransactionByIdOrRef(idOrRef: string) {
-  return runSanitizedDb('getPaymentTransactionByIdOrRef', async (database) => {
-    const rows = await database
+  return withPlatformTransaction('getPaymentTransactionByIdOrRef', async (tx) => {
+    const rows = await tx
       .select()
       .from(paymentTransactions)
       .where(
@@ -1985,40 +2052,38 @@ export async function rejectPendingTransactionByMaster(
   txId: string,
   reason: string
 ) {
-  return runSanitizedDb('rejectPendingTransactionByMaster', async (database) => {
-    return database.transaction(async (tx) => {
-      const rows = await tx
-        .select()
-        .from(paymentTransactions)
-        .where(eq(paymentTransactions.id, txId));
-      const cur = rows[0];
-      if (!cur) return null;
-      if (cur.status !== 'PENDING_VERIFICATION') {
-        throw new Error('Only transactions awaiting verification can be rejected.');
-      }
-      await tx.execute(
-        sql`SELECT set_config('app.current_company_id', ${cur.companyId}, true)`
-      );
-      const [updated] = await tx
-        .update(paymentTransactions)
-        .set({ status: 'FAILED', reason })
-        .where(eq(paymentTransactions.id, cur.id))
-        .returning();
-      if (cur.invoiceId) {
-        await tx
-          .update(invoices)
-          .set({ status: 'FAILED' })
-          .where(and(eq(invoices.id, cur.invoiceId), eq(invoices.status, 'OPEN')));
-      }
-      return mapTxRowToBillingTx(updated);
-    });
+  return withPlatformTransaction('rejectPendingTransactionByMaster', async (tx) => {
+    const rows = await tx
+      .select()
+      .from(paymentTransactions)
+      .where(eq(paymentTransactions.id, txId));
+    const cur = rows[0];
+    if (!cur) return null;
+    if (cur.status !== 'PENDING_VERIFICATION') {
+      throw new Error('Only transactions awaiting verification can be rejected.');
+    }
+    await tx.execute(
+      sql`SELECT set_config('app.platform_bypass', '', true), set_config('app.current_company_id', ${cur.companyId}, true)`
+    );
+    const [updated] = await tx
+      .update(paymentTransactions)
+      .set({ status: 'FAILED', reason })
+      .where(eq(paymentTransactions.id, cur.id))
+      .returning();
+    if (cur.invoiceId) {
+      await tx
+        .update(invoices)
+        .set({ status: 'FAILED' })
+        .where(and(eq(invoices.id, cur.invoiceId), eq(invoices.status, 'OPEN')));
+    }
+    return mapTxRowToBillingTx(updated);
   });
 }
 
 export async function getMasterFinanceDashboardData(
   ownerEmail: string
 ): Promise<MasterFinanceData> {
-  return runSanitizedDb('getMasterFinanceDashboardData', async (database) => {
+  return withPlatformTransaction('getMasterFinanceDashboardData', async (tx) => {
     const [
       compRows,
       userRows,
@@ -2034,27 +2099,27 @@ export async function getMasterFinanceDashboardData(
       ownerBank,
       settingsRow,
     ] = await Promise.all([
-      database.select().from(companies),
-      database.select().from(users),
-      database.select().from(projects),
-      database.select().from(customers),
-      database.select().from(subscriptions),
-      database
+      tx.select().from(companies),
+      tx.select().from(users),
+      tx.select().from(projects),
+      tx.select().from(customers),
+      tx.select().from(subscriptions),
+      tx
         .select()
         .from(paymentTransactions)
         .orderBy(desc(paymentTransactions.createdAt))
         .limit(120),
-      database
+      tx
         .select()
         .from(payoutTransfers)
         .orderBy(desc(payoutTransfers.initiatedAt))
         .limit(120),
-      database
+      tx
         .select()
         .from(ledgerEntries)
         .orderBy(desc(ledgerEntries.createdAt))
         .limit(120),
-      database
+      tx
         .select()
         .from(webhookEvents)
         .orderBy(desc(webhookEvents.receivedAt))
@@ -2265,7 +2330,7 @@ export async function getMasterFinanceDashboardData(
 // ============================================================================
 
 export async function getSystemDiagnosticsCounts() {
-  return runSanitizedDb('getSystemDiagnosticsCounts', async (database) => {
+  return withPlatformTransaction('getSystemDiagnosticsCounts', async (tx) => {
     const [
       compC,
       projC,
@@ -2280,18 +2345,18 @@ export async function getSystemDiagnosticsCounts() {
       fileC,
       migRows,
     ] = await Promise.all([
-      database.select({ cnt: sql<number>`count(*)::int` }).from(companies),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(projects),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(users),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(sheTemplates),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(sheRecords),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(incidents),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(capas),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(activities),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(workHoursLogs),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(paymentTransactions),
-      database.select({ cnt: sql<number>`count(*)::int` }).from(storedFiles),
-      database.select().from(schemaMigrationsLog),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(companies),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(projects),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(users),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(sheTemplates),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(sheRecords),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(incidents),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(capas),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(activities),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(workHoursLogs),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(paymentTransactions),
+      tx.select({ cnt: sql<number>`count(*)::int` }).from(storedFiles),
+      tx.select().from(schemaMigrationsLog),
     ]);
 
     return {
@@ -2327,8 +2392,8 @@ export async function listDeletedAuditIds(): Promise<{
 }
 
 export async function exportTenantCloudBackup(user: ServerUserRecord) {
-  return runSanitizedDb('exportTenantCloudBackup', async (database) => {
-    const isMaster = user.role === 'MASTER';
+  const isMaster = user.role === 'MASTER';
+  const fn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
     const [
       compRows,
       projRows,
@@ -2344,39 +2409,39 @@ export async function exportTenantCloudBackup(user: ServerUserRecord) {
       actRows,
     ] = await Promise.all([
       isMaster
-        ? database.select().from(companies)
-        : database.select().from(companies).where(eq(companies.id, user.companyId)),
+        ? tx.select().from(companies)
+        : tx.select().from(companies).where(eq(companies.id, user.companyId)),
       isMaster
-        ? database.select().from(projects)
-        : database.select().from(projects).where(eq(projects.companyId, user.companyId)),
+        ? tx.select().from(projects)
+        : tx.select().from(projects).where(eq(projects.companyId, user.companyId)),
       isMaster
-        ? database.select().from(users)
-        : database.select().from(users).where(eq(users.companyId, user.companyId)),
-      database.select().from(sheTemplates),
+        ? tx.select().from(users)
+        : tx.select().from(users).where(eq(users.companyId, user.companyId)),
+      tx.select().from(sheTemplates),
       isMaster
-        ? database.select().from(sheAllocations)
-        : database.select().from(sheAllocations).where(eq(sheAllocations.companyId, user.companyId)),
+        ? tx.select().from(sheAllocations)
+        : tx.select().from(sheAllocations).where(eq(sheAllocations.companyId, user.companyId)),
       isMaster
-        ? database.select().from(sheRecords)
-        : database.select().from(sheRecords).where(eq(sheRecords.companyId, user.companyId)),
+        ? tx.select().from(sheRecords)
+        : tx.select().from(sheRecords).where(eq(sheRecords.companyId, user.companyId)),
       isMaster
-        ? database.select().from(incidents)
-        : database.select().from(incidents).where(eq(incidents.companyId, user.companyId)),
+        ? tx.select().from(incidents)
+        : tx.select().from(incidents).where(eq(incidents.companyId, user.companyId)),
       isMaster
-        ? database.select().from(capas)
-        : database.select().from(capas).where(eq(capas.companyId, user.companyId)),
+        ? tx.select().from(capas)
+        : tx.select().from(capas).where(eq(capas.companyId, user.companyId)),
       isMaster
-        ? database.select().from(workHoursLogs)
-        : database.select().from(workHoursLogs).where(eq(workHoursLogs.companyId, user.companyId)),
+        ? tx.select().from(workHoursLogs)
+        : tx.select().from(workHoursLogs).where(eq(workHoursLogs.companyId, user.companyId)),
       isMaster
-        ? database.select().from(tasks)
-        : database.select().from(tasks).where(eq(tasks.companyId, user.companyId)),
+        ? tx.select().from(tasks)
+        : tx.select().from(tasks).where(eq(tasks.companyId, user.companyId)),
       isMaster
-        ? database.select().from(trainingStats)
-        : database.select().from(trainingStats).where(eq(trainingStats.companyId, user.companyId)),
+        ? tx.select().from(trainingStats)
+        : tx.select().from(trainingStats).where(eq(trainingStats.companyId, user.companyId)),
       isMaster
-        ? database.select().from(activities)
-        : database.select().from(activities).where(eq(activities.companyId, user.companyId)),
+        ? tx.select().from(activities)
+        : tx.select().from(activities).where(eq(activities.companyId, user.companyId)),
     ]);
 
     const allocationsMap: Record<string, string[]> = {};
@@ -2403,7 +2468,10 @@ export async function exportTenantCloudBackup(user: ServerUserRecord) {
       trainingStats: trRows,
       activities: actRows,
     };
-  });
+  };
+  return isMaster
+    ? withPlatformTransaction('exportTenantCloudBackup', fn)
+    : withTenantTransaction(user.companyId, 'exportTenantCloudBackup', fn);
 }
 
 export async function mergeTenantCloudBackup(
@@ -2420,6 +2488,30 @@ export async function mergeTenantCloudBackup(
   };
 }> {
   const companyId = user.companyId;
+  const isContractor = user.role === 'CONTRACTOR';
+  const validSheStatuses = new Set(['COMPLETE', 'PENDING_APPROVAL', 'MISSING', 'EXPIRED']);
+  const validIncCats = new Set([
+    'NEAR_MISS',
+    'FIRST_AID',
+    'MEDICAL_TREATMENT',
+    'LOST_TIME_INJURY',
+    'FATALITY',
+    'ENVIRONMENTAL',
+    'PROPERTY_DAMAGE',
+  ]);
+  const validSeverity = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']);
+  const validIncStatus = new Set(['OPEN', 'INVESTIGATING', 'CLOSED']);
+  const validCapaStatus = new Set(['OPEN', 'IN_PROGRESS', 'COMPLETE']);
+  const validPriority = new Set(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']);
+  const validActType = new Set([
+    'TRAINING',
+    'DRILL',
+    'TOOLBOX_TALK',
+    'INSPECTION',
+    'AUDIT',
+    'OBSERVATION',
+  ]);
+
   return withTenantTransaction(companyId, 'mergeTenantCloudBackup', async (tx) => {
     let pCount = 0;
     let rCount = 0;
@@ -2428,63 +2520,102 @@ export async function mergeTenantCloudBackup(
     let wCount = 0;
     let aCount = 0;
 
-    const projList = Array.isArray(snapshot.projects) ? snapshot.projects : [];
-    for (const raw of projList) {
-      const p = raw as Record<string, unknown>;
-      if (String(p.companyId || '') !== companyId) continue;
-      const inserted = await tx
-        .insert(projects)
-        .values({
-          id: String(p.id),
-          companyId,
-          name: String(p.name || ''),
-          code: String(p.code || ''),
-          location: String(p.location || ''),
-          clientName: String(p.clientName || ''),
-          startDate: String(p.startDate || ''),
-          endDate: String(p.endDate || ''),
-          assignedContractorIds: Array.isArray(p.assignedContractorIds)
-            ? (p.assignedContractorIds as string[])
-            : [],
-          status: String(p.status || 'ACTIVE'),
-        })
-        .onConflictDoNothing()
-        .returning({ id: projects.id });
-      if (inserted.length > 0) pCount++;
+    if (!isContractor) {
+      const projList = Array.isArray(snapshot.projects) ? snapshot.projects : [];
+      for (const raw of projList) {
+        const p = raw as Record<string, unknown>;
+        if (typeof p?.id !== 'string' || !p.id.trim()) continue;
+        if (String(p.companyId || '') !== companyId) continue;
+        const projStatus =
+          p.status === 'INACTIVE' || p.status === 'COMPLETED' || p.status === 'ON_HOLD'
+            ? p.status
+            : 'ACTIVE';
+        const inserted = await tx
+          .insert(projects)
+          .values({
+            id: String(p.id).slice(0, 128),
+            companyId,
+            name: String(p.name || '').slice(0, 200),
+            code: String(p.code || '').slice(0, 64),
+            location: String(p.location || '').slice(0, 200),
+            clientName: String(p.clientName || '').slice(0, 200),
+            startDate: String(p.startDate || '').slice(0, 32),
+            endDate: String(p.endDate || '').slice(0, 32),
+            assignedContractorIds: Array.isArray(p.assignedContractorIds)
+              ? (p.assignedContractorIds as unknown[]).map((id) => String(id)).slice(0, 200)
+              : [],
+            status: projStatus,
+          })
+          .onConflictDoNothing()
+          .returning({ id: projects.id });
+        if (inserted.length > 0) pCount++;
+      }
     }
+
+    const ownedProjects = await tx
+      .select({
+        id: projects.id,
+        assignedContractorIds: projects.assignedContractorIds,
+      })
+      .from(projects)
+      .where(eq(projects.companyId, companyId));
+
+    const allowedProjectSet = new Set(
+      ownedProjects
+        .filter(
+          (proj) =>
+            !isContractor ||
+            proj.assignedContractorIds.includes(user.id) ||
+            user.assignedProjectIds.includes(proj.id)
+        )
+        .map((proj) => proj.id)
+    );
 
     const recList = Array.isArray(snapshot.sheRecords) ? snapshot.sheRecords : [];
     for (const raw of recList) {
       const r = raw as Record<string, unknown>;
+      if (typeof r?.id !== 'string' || !r.id.trim()) continue;
       const pid = String(r.projectId || '');
-      if (!pid) continue;
-      const projCheck = await tx
-        .select({ id: projects.id })
-        .from(projects)
-        .where(and(eq(projects.id, pid), eq(projects.companyId, companyId)));
-      if (projCheck.length === 0) continue;
+      if (!pid || !allowedProjectSet.has(pid)) continue;
+
+      const rawStatus = String(r.status || 'MISSING');
+      let safeStatus = validSheStatuses.has(rawStatus) ? rawStatus : 'MISSING';
+      if (isContractor && safeStatus === 'COMPLETE') {
+        safeStatus = 'PENDING_APPROVAL';
+      }
 
       const inserted = await tx
         .insert(sheRecords)
         .values({
-          id: String(r.id),
+          id: String(r.id).slice(0, 128),
           companyId,
           projectId: pid,
-          contractorId: String(r.contractorId || ''),
-          templateId: String(r.templateId || ''),
-          status: String(r.status || 'MISSING'),
-          expiryDate: r.expiryDate ? String(r.expiryDate) : null,
-          fileName: r.fileName ? String(r.fileName) : null,
-          fileMime: r.fileMime ? String(r.fileMime) : null,
-          fileSize: r.fileSize === null || r.fileSize === undefined ? null : Number(r.fileSize),
-          storedFileId: r.storedFileId ? String(r.storedFileId) : null,
-          uploadedBy: r.uploadedBy ? String(r.uploadedBy) : null,
-          uploadedByName: r.uploadedByName ? String(r.uploadedByName) : null,
-          uploadedAt: r.uploadedAt ? String(r.uploadedAt) : null,
-          approvedBy: r.approvedBy ? String(r.approvedBy) : null,
-          approvedAt: r.approvedAt ? String(r.approvedAt) : null,
-          rejectionReason: r.rejectionReason ? String(r.rejectionReason) : null,
-          notes: r.notes ? String(r.notes) : null,
+          contractorId: isContractor ? user.id : String(r.contractorId || '').slice(0, 128),
+          templateId: String(r.templateId || '').slice(0, 128),
+          status: safeStatus,
+          expiryDate: r.expiryDate ? String(r.expiryDate).slice(0, 32) : null,
+          fileName: r.fileName ? String(r.fileName).slice(0, 255) : null,
+          fileMime: r.fileMime ? String(r.fileMime).slice(0, 128) : null,
+          fileSize:
+            r.fileSize === null || r.fileSize === undefined
+              ? null
+              : Math.max(0, Math.min(50 * 1024 * 1024, Math.trunc(Number(r.fileSize) || 0))),
+          storedFileId: null, // Never attach arbitrary storedFileId from client restore
+          uploadedBy: isContractor ? user.id : r.uploadedBy ? String(r.uploadedBy).slice(0, 128) : null,
+          uploadedByName: isContractor
+            ? user.name
+            : r.uploadedByName
+            ? String(r.uploadedByName).slice(0, 120)
+            : null,
+          uploadedAt: r.uploadedAt ? String(r.uploadedAt).slice(0, 32) : null,
+          approvedBy: isContractor ? null : r.approvedBy ? String(r.approvedBy).slice(0, 120) : null,
+          approvedAt: isContractor ? null : r.approvedAt ? String(r.approvedAt).slice(0, 32) : null,
+          rejectionReason: isContractor
+            ? null
+            : r.rejectionReason
+            ? String(r.rejectionReason).slice(0, 500)
+            : null,
+          notes: r.notes ? String(r.notes).slice(0, 500) : null,
         })
         .onConflictDoNothing()
         .returning({ id: sheRecords.id });
@@ -2494,21 +2625,27 @@ export async function mergeTenantCloudBackup(
     const incList = Array.isArray(snapshot.incidents) ? snapshot.incidents : [];
     for (const raw of incList) {
       const inc = raw as Record<string, unknown>;
+      if (typeof inc?.id !== 'string' || !inc.id.trim()) continue;
       if (String(inc.companyId || '') !== companyId) continue;
+      const pid = String(inc.projectId || '');
+      if (!pid || !allowedProjectSet.has(pid)) continue;
+      const rawCat = String(inc.category || 'NEAR_MISS');
+      const rawSev = String(inc.severity || 'LOW');
+      const rawStat = String(inc.status || 'OPEN');
       const inserted = await tx
         .insert(incidents)
         .values({
-          id: String(inc.id),
+          id: String(inc.id).slice(0, 128),
           companyId,
-          projectId: String(inc.projectId || ''),
-          category: String(inc.category || 'NEAR_MISS'),
-          title: String(inc.title || ''),
-          description: String(inc.description || ''),
-          location: String(inc.location || ''),
-          dateOccurred: String(inc.dateOccurred || ''),
-          reportedBy: String(inc.reportedBy || ''),
-          severity: String(inc.severity || 'LOW'),
-          status: String(inc.status || 'OPEN'),
+          projectId: pid,
+          category: validIncCats.has(rawCat) ? rawCat : 'NEAR_MISS',
+          title: String(inc.title || '').slice(0, 200),
+          description: String(inc.description || '').slice(0, 2000),
+          location: String(inc.location || '').slice(0, 200),
+          dateOccurred: String(inc.dateOccurred || '').slice(0, 32),
+          reportedBy: String(inc.reportedBy || '').slice(0, 120),
+          severity: validSeverity.has(rawSev) ? rawSev : 'LOW',
+          status: validIncStatus.has(rawStat) ? rawStat : 'OPEN',
         })
         .onConflictDoNothing()
         .returning({ id: incidents.id });
@@ -2518,20 +2655,25 @@ export async function mergeTenantCloudBackup(
     const capaList = Array.isArray(snapshot.capas) ? snapshot.capas : [];
     for (const raw of capaList) {
       const cp = raw as Record<string, unknown>;
+      if (typeof cp?.id !== 'string' || !cp.id.trim()) continue;
       if (String(cp.companyId || '') !== companyId) continue;
+      const pid = String(cp.projectId || '');
+      if (!pid || !allowedProjectSet.has(pid)) continue;
+      const rawStat = String(cp.status || 'OPEN');
+      const rawPri = String(cp.priority || 'MEDIUM');
       const inserted = await tx
         .insert(capas)
         .values({
-          id: String(cp.id),
+          id: String(cp.id).slice(0, 128),
           companyId,
-          projectId: String(cp.projectId || ''),
-          title: String(cp.title || ''),
-          source: String(cp.source || ''),
-          assignedTo: String(cp.assignedTo || ''),
-          dueDate: String(cp.dueDate || ''),
-          status: String(cp.status || 'OPEN'),
-          priority: String(cp.priority || 'MEDIUM'),
-          createdAt: String(cp.createdAt || ''),
+          projectId: pid,
+          title: String(cp.title || '').slice(0, 200),
+          source: String(cp.source || '').slice(0, 200),
+          assignedTo: String(cp.assignedTo || '').slice(0, 120),
+          dueDate: String(cp.dueDate || '').slice(0, 32),
+          status: validCapaStatus.has(rawStat) ? rawStat : 'OPEN',
+          priority: validPriority.has(rawPri) ? rawPri : 'MEDIUM',
+          createdAt: String(cp.createdAt || '').slice(0, 32),
         })
         .onConflictDoNothing()
         .returning({ id: capas.id });
@@ -2541,19 +2683,25 @@ export async function mergeTenantCloudBackup(
     const whList = Array.isArray(snapshot.workHoursLogs) ? snapshot.workHoursLogs : [];
     for (const raw of whList) {
       const wh = raw as Record<string, unknown>;
+      if (typeof wh?.id !== 'string' || !wh.id.trim()) continue;
       if (String(wh.companyId || '') !== companyId) continue;
+      const pid = String(wh.projectId || '');
+      if (!pid || !allowedProjectSet.has(pid)) continue;
+      const hoursVal = Number(wh.hoursWorked || 0);
+      const hcVal = Number(wh.headcount || 0);
+      if (!Number.isFinite(hoursVal) || hoursVal <= 0 || hoursVal > 1_000_000) continue;
       const inserted = await tx
         .insert(workHoursLogs)
         .values({
-          id: String(wh.id),
+          id: String(wh.id).slice(0, 128),
           companyId,
-          projectId: String(wh.projectId || ''),
-          periodLabel: String(wh.periodLabel || ''),
-          hoursWorked: Number(wh.hoursWorked || 0),
-          headcount: Number(wh.headcount || 0),
-          submittedBy: String(wh.submittedBy || ''),
-          submittedAt: String(wh.submittedAt || ''),
-          submittedTime: wh.submittedTime ? String(wh.submittedTime) : null,
+          projectId: pid,
+          periodLabel: String(wh.periodLabel || '').slice(0, 64),
+          hoursWorked: Math.trunc(hoursVal),
+          headcount: Number.isFinite(hcVal) ? Math.max(0, Math.min(100_000, Math.trunc(hcVal))) : 0,
+          submittedBy: String(wh.submittedBy || '').slice(0, 120),
+          submittedAt: String(wh.submittedAt || '').slice(0, 32),
+          submittedTime: wh.submittedTime ? String(wh.submittedTime).slice(0, 16) : null,
         })
         .onConflictDoNothing()
         .returning({ id: workHoursLogs.id });
@@ -2563,20 +2711,24 @@ export async function mergeTenantCloudBackup(
     const actList = Array.isArray(snapshot.activities) ? snapshot.activities : [];
     for (const raw of actList) {
       const act = raw as Record<string, unknown>;
+      if (typeof act?.id !== 'string' || !act.id.trim()) continue;
       if (String(act.companyId || '') !== companyId) continue;
+      const pid = String(act.projectId || '');
+      if (!pid || !allowedProjectSet.has(pid)) continue;
+      const rawType = String(act.type || 'OBSERVATION');
       const inserted = await tx
         .insert(activities)
         .values({
-          id: String(act.id),
+          id: String(act.id).slice(0, 128),
           companyId,
-          projectId: String(act.projectId || ''),
-          type: String(act.type || 'OBSERVATION'),
-          title: String(act.title || ''),
-          details: String(act.details || ''),
-          recordedBy: String(act.recordedBy || ''),
-          recordedAt: String(act.recordedAt || ''),
-          recordedTime: act.recordedTime ? String(act.recordedTime) : null,
-          scoreOrOutcome: String(act.scoreOrOutcome || ''),
+          projectId: pid,
+          type: validActType.has(rawType) ? rawType : 'OBSERVATION',
+          title: String(act.title || '').slice(0, 200),
+          details: String(act.details || '').slice(0, 2000),
+          recordedBy: String(act.recordedBy || '').slice(0, 120),
+          recordedAt: String(act.recordedAt || '').slice(0, 32),
+          recordedTime: act.recordedTime ? String(act.recordedTime).slice(0, 16) : null,
+          scoreOrOutcome: String(act.scoreOrOutcome || '').slice(0, 200),
         })
         .onConflictDoNothing()
         .returning({ id: activities.id });
@@ -2597,7 +2749,7 @@ export async function mergeTenantCloudBackup(
 }
 
 export async function exportFullPlatformJsonSnapshot() {
-  return runSanitizedDb('exportFullPlatformJsonSnapshot', async (database) => {
+  return withPlatformTransaction('exportFullPlatformJsonSnapshot', async (tx) => {
     const [
       compRows,
       projRows,
@@ -2619,24 +2771,24 @@ export async function exportFullPlatformJsonSnapshot() {
       payoutRows,
       ownerBank,
     ] = await Promise.all([
-      database.select().from(companies),
-      database.select().from(projects),
-      database.select().from(users),
-      database.select().from(sheTemplates),
-      database.select().from(sheAllocations),
-      database.select().from(sheRecords),
-      database.select().from(storedFiles),
-      database.select().from(incidents),
-      database.select().from(capas),
-      database.select().from(workHoursLogs),
-      database.select().from(tasks),
-      database.select().from(trainingStats),
-      database.select().from(activities),
-      database.select().from(announcements),
+      tx.select().from(companies),
+      tx.select().from(projects),
+      tx.select().from(users),
+      tx.select().from(sheTemplates),
+      tx.select().from(sheAllocations),
+      tx.select().from(sheRecords),
+      tx.select().from(storedFiles),
+      tx.select().from(incidents),
+      tx.select().from(capas),
+      tx.select().from(workHoursLogs),
+      tx.select().from(tasks),
+      tx.select().from(trainingStats),
+      tx.select().from(activities),
+      tx.select().from(announcements),
       getSystemSettings(),
       getPlansMapFromDb(),
-      database.select().from(paymentTransactions),
-      database.select().from(payoutTransfers),
+      tx.select().from(paymentTransactions),
+      tx.select().from(payoutTransfers),
       getOwnerBankAccount(),
     ]);
 

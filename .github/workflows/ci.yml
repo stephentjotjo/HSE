@@ -1,0 +1,86 @@
+name: CI Security & Build Verification
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Audit, Rules Lint, Isolated Tests & Build
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: thor_iso_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_test_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d thor_iso_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run dependency security audit (high & critical)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: TypeScript static typecheck
+        run: npm run lint
+
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
+      - name: Run Phase 1 unit tests (no DB required)
+        run: npm run test:unit
+
+      - name: Provision isolated CI PostgreSQL role & push schema + hardening SQL
+        env:
+          PGPASSWORD: ci_test_postgres_password
+          SQL_HOST: 127.0.0.1
+          SQL_PORT: '5432'
+          SQL_DB_NAME: thor_iso_test
+          SQL_USER: postgres
+          SQL_PASSWORD: ci_test_postgres_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d thor_iso_test -c "CREATE ROLE ai_studio_app_user LOGIN PASSWORD 'ci_app_password' NOBYPASSRLS;"
+          npx drizzle-kit push --force --config=src/db/drizzle.config.ts
+          psql -h 127.0.0.1 -U postgres -d thor_iso_test -f migrations/phase1_security_hardening.sql
+
+      - name: Run full integration & security suite against isolated thor_iso_test
+        env:
+          NODE_ENV: test
+          SQL_HOST: 127.0.0.1
+          SQL_PORT: '5432'
+          SQL_DB_NAME: thor_iso_test
+          SQL_USER: ai_studio_app_user
+          SQL_PASSWORD: ci_app_password
+          SQL_ADMIN_USER: postgres
+          SQL_ADMIN_PASSWORD: ci_test_postgres_password
+          SESSION_SECRET: ci_test_session_secret_minimum_32_characters_01
+          BANK_ENCRYPTION_KEY: ci_test_bank_encryption_key_min_32_characters_02
+          AUTH_STORE_STRICT: 'true'
+        run: npm test
+
+      - name: Build production frontend bundle
+        run: npm run build

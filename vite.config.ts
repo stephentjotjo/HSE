@@ -99,6 +99,21 @@ export default defineConfig(() => {
             {
               name: 'pwa-dev-manifest-no-hmr',
               apply: 'serve' as const,
+              transform(code: string, id: string) {
+                if (!/vite[\\/]dist[\\/]client[\\/]client\.mjs/.test(id)) return null;
+                const startMarker = 'const transport = normalizeModuleRunnerTransport(';
+                const endMarker = '\nlet willUnload = false;';
+                const startIdx = code.indexOf(startMarker);
+                const endIdx = startIdx === -1 ? -1 : code.indexOf(endMarker, startIdx);
+                if (startIdx === -1 || endIdx === -1) return null;
+                return {
+                  code:
+                    code.slice(0, startIdx) +
+                    'const transport = normalizeModuleRunnerTransport({ connect() {}, disconnect() {}, send() {} });' +
+                    code.slice(endIdx),
+                  map: null,
+                };
+              },
               transformIndexHtml(html: string) {
                 if (html.includes('rel="manifest"')) return html;
                 return html.replace('</head>', '  <link rel="manifest" href="/manifest.webmanifest">\n  </head>');
@@ -113,6 +128,12 @@ export default defineConfig(() => {
                     res.statusCode = 200;
                     res.setHeader('Content-Type', 'application/manifest+json');
                     res.end(JSON.stringify(pwaManifest, null, 2));
+                    return;
+                  }
+                  if (req.url?.startsWith('/@vite-plugin-pwa/pwa-entry-point-loaded')) {
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', 'application/javascript');
+                    res.end('export default function registerDevSW() {}\n');
                     return;
                   }
                   next();

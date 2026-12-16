@@ -418,16 +418,7 @@ export const SubscriberRegistrationStage: React.FC<SubscriberRegistrationStagePr
       }
     }
 
-    if (!useGatewayHosted) {
-      const eftCheck = validateEftReference(initialEftProof);
-      if (!eftCheck.valid) {
-        setError(
-          eftCheck.reason ||
-            'Enter your 6–36 character South African Bank EFT deposit reference to register via Manual EFT.'
-        );
-        return;
-      }
-    } else if (initialEftProof.trim().length > 0) {
+    if (initialEftProof.trim().length > 0) {
       const eftCheck = validateEftReference(initialEftProof);
       if (!eftCheck.valid) {
         setError(eftCheck.reason || 'Invalid EFT payment reference.');
@@ -469,18 +460,36 @@ export const SubscriberRegistrationStage: React.FC<SubscriberRegistrationStagePr
 
       setAccountNumber('');
       setReceipt(res);
+
+      if (res.checkoutUrl) {
+        try {
+          sessionStorage.setItem(PENDING_CLAIM_KEY, res.claimToken);
+          sessionStorage.setItem(PENDING_RECEIPT_KEY, JSON.stringify(res));
+        } catch {
+          // ignore
+        }
+        window.location.assign(res.checkoutUrl);
+        return;
+      }
+
+      if (res.token && res.user) {
+        try {
+          sessionStorage.removeItem(PENDING_CLAIM_KEY);
+          sessionStorage.removeItem(PENDING_RECEIPT_KEY);
+        } catch {
+          // ignore
+        }
+        setAuthToken(res.token);
+        onEnterPortal(res.user);
+        return;
+      }
+
       try {
         sessionStorage.setItem(PENDING_CLAIM_KEY, res.claimToken);
         sessionStorage.setItem(PENDING_RECEIPT_KEY, JSON.stringify(res));
       } catch {
         // ignore
       }
-
-      if (res.checkoutUrl) {
-        window.location.assign(res.checkoutUrl);
-        return;
-      }
-
       setStep(4);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Subscription registration failed');
@@ -1087,9 +1096,9 @@ export const SubscriberRegistrationStage: React.FC<SubscriberRegistrationStagePr
                     : 'border-neutral-200 bg-white'
                 }`}
               >
-                <div className="font-semibold text-[#222528]">Manual South African Bank EFT</div>
+                <div className="font-semibold text-[#222528]">SA Bank Details (EFT / Debit Order)</div>
                 <div className="text-[11px] text-neutral-500">
-                  Pay into Master Settlement Bank — unlocks after Master Owner clearance confirmation.
+                  Subscribe with your South African bank account for immediate portal access while settlement clears.
                 </div>
               </button>
             </div>
@@ -1128,10 +1137,18 @@ export const SubscriberRegistrationStage: React.FC<SubscriberRegistrationStagePr
               </label>
               <select
                 value={methodType}
-                onChange={(e) => setMethodType(e.target.value as PaymentMandateType)}
+                onChange={(e) => {
+                  const next = e.target.value as PaymentMandateType;
+                  setMethodType(next);
+                  if (next === 'CARD') {
+                    setCheckoutMode('ONLINE_GATEWAY');
+                  } else {
+                    setCheckoutMode('MANUAL_EFT');
+                  }
+                }}
                 className="w-full px-3 py-2 border border-neutral-300 rounded-md bg-white"
               >
-                {hasLiveGateway && checkoutMode === 'ONLINE_GATEWAY' && (
+                {hasLiveGateway && (
                   <option value="CARD">PayFast Online (Card / Instant EFT / PayShap)</option>
                 )}
                 <option value="EFT_MANDATE">SA Bank Account — EFT Settlement</option>
@@ -1275,15 +1292,14 @@ export const SubscriberRegistrationStage: React.FC<SubscriberRegistrationStagePr
             {(!hasLiveGateway || checkoutMode === 'MANUAL_EFT') && (
               <div>
                 <label className="block font-semibold text-neutral-700 mb-1">
-                  Bank EFT Proof Reference (6–36 chars)
+                  Bank EFT Proof Reference (Optional, 6–36 chars)
                 </label>
                 <input
                   type="text"
-                  required
                   maxLength={36}
                   value={initialEftProof}
                   onChange={(e) => setInitialEftProof(e.target.value.toUpperCase())}
-                  placeholder="e.g. FNB-EFT-893204"
+                  placeholder="Optional e.g. FNB-EFT-893204"
                   className="w-full px-3 py-2 border border-neutral-300 rounded-md bg-white font-mono"
                 />
               </div>
@@ -1381,7 +1397,7 @@ export const SubscriberRegistrationStage: React.FC<SubscriberRegistrationStagePr
                   ? 'Initiating Verification...'
                   : hasLiveGateway && checkoutMode === 'ONLINE_GATEWAY'
                   ? `Proceed to PayFast Checkout (${selectedPlan.currency}${selectedDueAmount.toLocaleString()})`
-                  : `Register & Submit EFT Verification (${selectedPlan.currency}${selectedDueAmount.toLocaleString()})`}
+                  : `Subscribe & Sign In Now (${selectedPlan.currency}${selectedDueAmount.toLocaleString()})`}
               </span>
             </button>
           </div>

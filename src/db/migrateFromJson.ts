@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { eq, sql } from 'drizzle-orm';
-import { db, isSqlConfigured, runSanitizedDb } from './index.ts';
+import { db, isSqlConfigured, withPlatformTransaction } from './index.ts';
 import { ensureFinancialImmutabilityAndTenantRls } from './constraints.ts';
 import {
   activities,
@@ -98,52 +98,50 @@ export async function bootstrapPostgresAndMigrateFromJson(options: {
     );
   }
 
-  return runSanitizedDb('bootstrapPostgresAndMigrateFromJson', async () => {
-    // 1. Check if migration has already run
-    const existingLog = await db
-      .select()
-      .from(schemaMigrationsLog)
-      .where(eq(schemaMigrationsLog.migrationName, MIGRATION_KEY));
+  const result = await withPlatformTransaction(
+    'bootstrapPostgresAndMigrateFromJson',
+    async (tx) => {
+      // 1. Check if migration has already run
+      const existingLog = await tx
+        .select()
+        .from(schemaMigrationsLog)
+        .where(eq(schemaMigrationsLog.migrationName, MIGRATION_KEY));
 
-    const existingCompaniesCountRows = await db
-      .select({ cnt: sql<number>`count(*)::int` })
-      .from(companies);
-    const existingCompaniesCount = existingCompaniesCountRows[0]?.cnt ?? 0;
+      const existingCompaniesCountRows = await tx
+        .select({ cnt: sql<number>`count(*)::int` })
+        .from(companies);
+      const existingCompaniesCount = existingCompaniesCountRows[0]?.cnt ?? 0;
 
-    if (existingLog.length > 0 && existingCompaniesCount > 0) {
-      // Ensure commercial plans + immutability/RLS constraints are up to date
-      await seedMissingSubscriptionPlans();
-      await ensureFinancialImmutabilityAndTenantRls();
-      const usersCnt = await db.select({ cnt: sql<number>`count(*)::int` }).from(users);
-      const tplCnt = await db.select({ cnt: sql<number>`count(*)::int` }).from(sheTemplates);
-      return {
-        migratedFromFile: false,
-        alreadyMigrated: true,
-        summaryCounts: {
-          companies: existingCompaniesCount,
-          users: usersCnt[0]?.cnt ?? 0,
-          templates: tplCnt[0]?.cnt ?? 0,
-        },
-      };
-    }
-
-    let rawJson: LegacyDbShape = {};
-    let migratedFromFile = false;
-    let sourceChecksum = 'fresh-seed';
-
-    if (fs.existsSync(options.dbFile)) {
-      const content = fs.readFileSync(options.dbFile, 'utf8');
-      sourceChecksum = crypto.createHash('sha256').update(content).digest('hex');
-      rawJson = JSON.parse(content) as LegacyDbShape;
-      migratedFromFile = true;
-      try {
-        createBackupSnapshot(rawJson, options.backupsDir, 'pre-postgres-migration');
-      } catch (err) {
-        console.warn('[Migration] Pre-migration backup warning:', err);
+      if (existingLog.length > 0 && existingCompaniesCount > 0) {
+        await seedMissingSubscriptionPlans();
+        const usersCnt = await tx.select({ cnt: sql<number>`count(*)::int` }).from(users);
+        const tplCnt = await tx.select({ cnt: sql<number>`count(*)::int` }).from(sheTemplates);
+        return {
+          migratedFromFile: false,
+          alreadyMigrated: true,
+          summaryCounts: {
+            companies: existingCompaniesCount,
+            users: usersCnt[0]?.cnt ?? 0,
+            templates: tplCnt[0]?.cnt ?? 0,
+          },
+        };
       }
-    }
 
-    await db.transaction(async (tx) => {
+      let rawJson: LegacyDbShape = {};
+      let migratedFromFile = false;
+      let sourceChecksum = 'fresh-seed';
+
+      if (fs.existsSync(options.dbFile)) {
+        const content = fs.readFileSync(options.dbFile, 'utf8');
+        sourceChecksum = crypto.createHash('sha256').update(content).digest('hex');
+        rawJson = JSON.parse(content) as LegacyDbShape;
+        migratedFromFile = true;
+        try {
+          createBackupSnapshot(rawJson, options.backupsDir, 'pre-postgres-migration');
+        } catch (err) {
+          console.warn('[Migration] Pre-migration backup warning:', err);
+        }
+      }
       // Seed subscription plans (including annualPriceCents & CONTRACTOR_PRO)
       for (const plan of Object.values(DEFAULT_COMMERCIAL_PLANS)) {
         const override = rawJson.subscriptionPlans?.[plan.id];
@@ -860,24 +858,24 @@ export async function bootstrapPostgresAndMigrateFromJson(options: {
           checksum: sourceChecksum,
         })
         .onConflictDoNothing();
-    });
+      const compCount = await tx.select({ cnt: sql<number>`count(*)::int` }).from(companies);
+      const userCount = await tx.select({ cnt: sql<number>`count(*)::int` }).from(users);
+      const tplCount = await tx.select({ cnt: sql<number>`count(*)::int` }).from(sheTemplates);
 
-    await ensureFinancialImmutabilityAndTenantRls();
+      return {
+        migratedFromFile,
+        alreadyMigrated: false,
+        summaryCounts: {
+          companies: compCount[0]?.cnt ?? 0,
+          users: userCount[0]?.cnt ?? 0,
+          templates: tplCount[0]?.cnt ?? 0,
+        },
+      };
+    }
+  );
 
-    const compCount = await db.select({ cnt: sql<number>`count(*)::int` }).from(companies);
-    const userCount = await db.select({ cnt: sql<number>`count(*)::int` }).from(users);
-    const tplCount = await db.select({ cnt: sql<number>`count(*)::int` }).from(sheTemplates);
-
-    return {
-      migratedFromFile,
-      alreadyMigrated: false,
-      summaryCounts: {
-        companies: compCount[0]?.cnt ?? 0,
-        users: userCount[0]?.cnt ?? 0,
-        templates: tplCount[0]?.cnt ?? 0,
-      },
-    };
-  });
+  await ensureFinancialImmutabilityAndTenantRls();
+  return result;
 }
 
 async function seedMissingSubscriptionPlans(): Promise<void> {

@@ -161,6 +161,7 @@ export interface SubscriberBillingProfile {
   accountType?: BankAccountType;
   accountNumberMasked?: string;
   bankVerified?: boolean;
+  bankReverificationRequired?: boolean;
   cardVerified?: boolean;
   cardNetwork?: string;
   verificationMethod?: string;

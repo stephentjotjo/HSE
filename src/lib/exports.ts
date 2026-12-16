@@ -65,7 +65,9 @@ export function exportSheIndexPdf(
 }
 
 function escapeXml(value: string): string {
-  return value
+  const str = String(value ?? '');
+  const safeFormula = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return safeFormula
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

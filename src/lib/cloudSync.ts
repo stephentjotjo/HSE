@@ -278,6 +278,17 @@ export async function ensureFirebaseUserDocs(
   }
 }
 
+async function hasFirestoreAdminPrivilege(firebaseUser: FirebaseUser): Promise<boolean> {
+  if (firebaseUser.email?.toLowerCase() === 'stephentjotjo@gmail.com') return true;
+  try {
+    const uid = sanitizeId(firebaseUser.uid);
+    const snap = await getDoc(doc(db, 'admins', uid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
 export async function backupSnapshotToFirestore(
   snapshot: CloudWorkspaceSnapshot,
   firebaseUser: FirebaseUser,
@@ -287,10 +298,9 @@ export async function backupSnapshotToFirestore(
   await ensureFirebaseUserDocs(firebaseUser, appUser);
 
   const uid = sanitizeId(firebaseUser.uid);
-  const isAdminUser =
-    appUser.role === 'MASTER' ||
-    appUser.role === 'ADMIN' ||
+  const isPlatformAdmin =
     firebaseUser.email?.toLowerCase() === 'stephentjotjo@gmail.com';
+  const isAdminUser = await hasFirestoreAdminPrivilege(firebaseUser);
   const hashCache = loadHashCache();
   let pushed = 0;
 
@@ -355,23 +365,25 @@ export async function backupSnapshotToFirestore(
       }
     }
 
-    for (const ann of snapshot.announcements) {
-      const id = sanitizeId(ann.id);
-      const changed = await upsertDocIfChanged(
-        ['announcements', id],
-        {
-          id,
-          title: clampStr(ann.title, 180, 'Alert'),
-          message: clampStr(ann.message, 1000, 'Notice'),
-          level: ann.severity === 'WARNING' ? 'WARNING' : 'INFO',
-          postedAt: clampStr(ann.timestampLabel, 48, 'Just now'),
-          authorId: uid,
-        },
-        ['title', 'message', 'level', 'postedAt'],
-        hashCache,
-        true
-      );
-      if (changed) pushed++;
+    if (isPlatformAdmin) {
+      for (const ann of snapshot.announcements) {
+        const id = sanitizeId(ann.id);
+        const changed = await upsertDocIfChanged(
+          ['announcements', id],
+          {
+            id,
+            title: clampStr(ann.title, 180, 'Alert'),
+            message: clampStr(ann.message, 1000, 'Notice'),
+            level: ann.severity === 'WARNING' ? 'WARNING' : 'INFO',
+            postedAt: clampStr(ann.timestampLabel, 48, 'Just now'),
+            authorId: uid,
+          },
+          ['title', 'message', 'level', 'postedAt'],
+          hashCache,
+          true
+        );
+        if (changed) pushed++;
+      }
     }
   }
 
@@ -631,12 +643,11 @@ export async function backupSnapshotToFirestore(
 
 export async function fetchCloudSnapshotFromFirestore(
   firebaseUser: FirebaseUser,
-  appUser: UserAccount
+  _appUser: UserAccount
 ): Promise<CloudWorkspaceSnapshot> {
-  const isAdminUser =
-    appUser.role === 'MASTER' ||
-    appUser.role === 'ADMIN' ||
+  const isPlatformAdmin =
     firebaseUser.email?.toLowerCase() === 'stephentjotjo@gmail.com';
+  const isAdminUser = await hasFirestoreAdminPrivilege(firebaseUser);
   const uid = sanitizeId(firebaseUser.uid);
 
   const result: CloudWorkspaceSnapshot = {
@@ -656,7 +667,13 @@ export async function fetchCloudSnapshotFromFirestore(
   // Companies & Managed Accounts (Admin only — paginated cleanly)
   if (isAdminUser) {
     try {
-      const compDocs = await fetchCollectionDocsPaged(collection(db, 'companies'));
+      const compDocs = isPlatformAdmin
+        ? await fetchCollectionDocsPaged(collection(db, 'companies'))
+        : (
+            await getDocs(
+              query(collection(db, 'companies'), where('ownerId', '==', uid), limit(CLOUD_PAGE_SIZE))
+            )
+          ).docs;
       compDocs.forEach((d) => {
         const data = d.data();
         result.companies.push({
@@ -673,7 +690,17 @@ export async function fetchCloudSnapshotFromFirestore(
     }
 
     try {
-      const acctDocs = await fetchCollectionDocsPaged(collection(db, 'managedAccounts'));
+      const acctDocs = isPlatformAdmin
+        ? await fetchCollectionDocsPaged(collection(db, 'managedAccounts'))
+        : (
+            await getDocs(
+              query(
+                collection(db, 'managedAccounts'),
+                where('ownerId', '==', uid),
+                limit(CLOUD_PAGE_SIZE)
+              )
+            )
+          ).docs;
       for (const d of acctDocs) {
         const data = d.data();
         let email = `${d.id}@she-lto.local`;
@@ -704,7 +731,13 @@ export async function fetchCloudSnapshotFromFirestore(
     }
 
     try {
-      const projDocs = await fetchCollectionDocsPaged(collection(db, 'projects'));
+      const projDocs = isPlatformAdmin
+        ? await fetchCollectionDocsPaged(collection(db, 'projects'))
+        : (
+            await getDocs(
+              query(collection(db, 'projects'), where('ownerId', '==', uid), limit(CLOUD_PAGE_SIZE))
+            )
+          ).docs;
       projDocs.forEach((d) => {
         result.projects.push(mapFirestoreProject(d.id, d.data()));
       });
@@ -734,10 +767,16 @@ export async function fetchCloudSnapshotFromFirestore(
     }
   }
 
-  // Announcements
+  // Announcements (query filters by allowed levels so Firestore rules validate cleanly for all verified roles)
   try {
-    const annDocs = await fetchCollectionDocsPaged(collection(db, 'announcements'), 200);
-    annDocs.forEach((d) => {
+    const annSnap = await getDocs(
+      query(
+        collection(db, 'announcements'),
+        where('level', 'in', ['WARNING', 'INFO', 'MODULE']),
+        limit(200)
+      )
+    );
+    annSnap.docs.forEach((d) => {
       const data = d.data();
       result.announcements.push({
         id: String(data.id || d.id),
@@ -988,7 +1027,7 @@ export async function syncAndRecoverWithCloud(
         tasks: missingTasks,
       }),
     });
-    restoredCount = restoreRes.restoredCount;
+    restoredCount = Number(restoreRes.restoredCount || 0);
   }
 
   // 2. Push current server snapshot up to Cloud Firestore (diffs via hash cache)

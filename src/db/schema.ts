@@ -1,13 +1,24 @@
+import { sql } from 'drizzle-orm';
 import {
   boolean,
   index,
   integer,
   jsonb,
+  pgPolicy,
   pgTable,
   text,
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+
+const tenantCompanyIdRlsPolicy = () =>
+  pgPolicy('thor_tenant_isolation', {
+    as: 'permissive',
+    for: 'all',
+    to: 'public',
+    using: sql`(current_setting('app.platform_bypass', true) = 'true' OR (NULLIF(current_setting('app.current_company_id', true), '') IS NOT NULL AND company_id = current_setting('app.current_company_id', true)))`,
+    withCheck: sql`(current_setting('app.platform_bypass', true) = 'true' OR (NULLIF(current_setting('app.current_company_id', true), '') IS NOT NULL AND company_id = current_setting('app.current_company_id', true)))`,
+  });
 
 export const companies = pgTable(
   'companies',
@@ -36,6 +47,13 @@ export const companies = pgTable(
   (table) => [
     index('idx_companies_status').on(table.status),
     index('idx_companies_billing_status').on(table.billingStatus),
+    pgPolicy('thor_tenant_isolation', {
+      as: 'permissive',
+      for: 'all',
+      to: 'public',
+      using: sql`(current_setting('app.platform_bypass', true) = 'true' OR (NULLIF(current_setting('app.current_company_id', true), '') IS NOT NULL AND id = current_setting('app.current_company_id', true)))`,
+      withCheck: sql`(current_setting('app.platform_bypass', true) = 'true' OR (NULLIF(current_setting('app.current_company_id', true), '') IS NOT NULL AND id = current_setting('app.current_company_id', true)))`,
+    }),
   ]
 );
 
@@ -72,6 +90,7 @@ export const users = pgTable(
     uniqueIndex('idx_users_email_unique').on(table.email),
     index('idx_users_company_id').on(table.companyId),
     index('idx_users_firebase_uid').on(table.firebaseUid),
+    tenantCompanyIdRlsPolicy(),
   ]
 );
 
@@ -91,7 +110,7 @@ export const projects = pgTable(
     assignedContractorIds: jsonb('assigned_contractor_ids').$type<string[]>().notNull().default([]),
     status: text('status').notNull().default('ACTIVE'),
   },
-  (table) => [index('idx_projects_company_id').on(table.companyId)]
+  (table) => [index('idx_projects_company_id').on(table.companyId), tenantCompanyIdRlsPolicy()]
 );
 
 export const sheTemplates = pgTable('she_templates', {
@@ -122,6 +141,7 @@ export const sheAllocations = pgTable(
   (table) => [
     index('idx_she_allocations_company_id').on(table.companyId),
     index('idx_she_allocations_project_contractor').on(table.projectId, table.contractorId),
+    tenantCompanyIdRlsPolicy(),
   ]
 );
 
@@ -157,6 +177,7 @@ export const sheRecords = pgTable(
   (table) => [
     index('idx_she_records_company_project').on(table.companyId, table.projectId),
     index('idx_she_records_contractor').on(table.contractorId),
+    tenantCompanyIdRlsPolicy(),
   ]
 );
 
@@ -173,7 +194,7 @@ export const storedFiles = pgTable(
     deduplicatedFromId: text('deduplicated_from_id'),
     uploadedAt: text('uploaded_at').notNull(),
   },
-  (table) => [index('idx_stored_files_sha256').on(table.sha256)]
+  (table) => [index('idx_stored_files_sha256').on(table.sha256), tenantCompanyIdRlsPolicy()]
 );
 
 export const incidents = pgTable(
@@ -193,7 +214,7 @@ export const incidents = pgTable(
     severity: text('severity').notNull(),
     status: text('status').notNull(),
   },
-  (table) => [index('idx_incidents_company_id').on(table.companyId)]
+  (table) => [index('idx_incidents_company_id').on(table.companyId), tenantCompanyIdRlsPolicy()]
 );
 
 export const capas = pgTable(
@@ -212,7 +233,7 @@ export const capas = pgTable(
     priority: text('priority').notNull(),
     createdAt: text('created_at').notNull(),
   },
-  (table) => [index('idx_capas_company_id').on(table.companyId)]
+  (table) => [index('idx_capas_company_id').on(table.companyId), tenantCompanyIdRlsPolicy()]
 );
 
 export const workHoursLogs = pgTable(
@@ -230,7 +251,7 @@ export const workHoursLogs = pgTable(
     submittedAt: text('submitted_at').notNull(),
     submittedTime: text('submitted_time'),
   },
-  (table) => [index('idx_work_hours_company_id').on(table.companyId)]
+  (table) => [index('idx_work_hours_company_id').on(table.companyId), tenantCompanyIdRlsPolicy()]
 );
 
 export const tasks = pgTable(
@@ -247,7 +268,7 @@ export const tasks = pgTable(
     dueDate: text('due_date').notNull(),
     status: text('status').notNull(),
   },
-  (table) => [index('idx_tasks_company_id').on(table.companyId)]
+  (table) => [index('idx_tasks_company_id').on(table.companyId), tenantCompanyIdRlsPolicy()]
 );
 
 export const trainingStats = pgTable(
@@ -263,7 +284,7 @@ export const trainingStats = pgTable(
     status: text('status').notNull(),
     expiryDate: text('expiry_date'),
   },
-  (table) => [index('idx_training_stats_company_id').on(table.companyId)]
+  (table) => [index('idx_training_stats_company_id').on(table.companyId), tenantCompanyIdRlsPolicy()]
 );
 
 export const activities = pgTable(
@@ -282,7 +303,7 @@ export const activities = pgTable(
     recordedTime: text('recorded_time'),
     scoreOrOutcome: text('score_or_outcome').notNull(),
   },
-  (table) => [index('idx_activities_company_id').on(table.companyId)]
+  (table) => [index('idx_activities_company_id').on(table.companyId), tenantCompanyIdRlsPolicy()]
 );
 
 export const announcements = pgTable(
@@ -296,7 +317,16 @@ export const announcements = pgTable(
     category: text('category').notNull(),
     timestampLabel: text('timestamp_label').notNull(),
   },
-  (table) => [index('idx_announcements_company_id').on(table.companyId)]
+  (table) => [
+    index('idx_announcements_company_id').on(table.companyId),
+    pgPolicy('thor_tenant_isolation', {
+      as: 'permissive',
+      for: 'all',
+      to: 'public',
+      using: sql`(current_setting('app.platform_bypass', true) = 'true' OR company_id IS NULL OR (NULLIF(current_setting('app.current_company_id', true), '') IS NOT NULL AND company_id = current_setting('app.current_company_id', true)))`,
+      withCheck: sql`(current_setting('app.platform_bypass', true) = 'true' OR (NULLIF(current_setting('app.current_company_id', true), '') IS NOT NULL AND company_id = current_setting('app.current_company_id', true)))`,
+    }),
+  ]
 );
 
 export const systemSettings = pgTable('system_settings', {
@@ -369,7 +399,10 @@ export const customers = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [uniqueIndex('idx_customers_company_unique').on(table.companyId)]
+  (table) => [
+    uniqueIndex('idx_customers_company_unique').on(table.companyId),
+    tenantCompanyIdRlsPolicy(),
+  ]
 );
 
 export const subscriptions = pgTable(
@@ -411,6 +444,7 @@ export const subscriptions = pgTable(
   (table) => [
     uniqueIndex('idx_subscriptions_company_unique').on(table.companyId),
     index('idx_subscriptions_status_retry').on(table.status, table.nextRetryAt),
+    tenantCompanyIdRlsPolicy(),
   ]
 );
 
@@ -421,10 +455,10 @@ export const invoices = pgTable(
     invoiceNumber: text('invoice_number').notNull(),
     companyId: text('company_id')
       .notNull()
-      .references(() => companies.id, { onDelete: 'cascade' }),
+      .references(() => companies.id, { onDelete: 'restrict' }),
     subscriptionId: text('subscription_id')
       .notNull()
-      .references(() => subscriptions.id, { onDelete: 'cascade' }),
+      .references(() => subscriptions.id, { onDelete: 'restrict' }),
     planId: text('plan_id').notNull(),
     planName: text('plan_name').notNull(),
     billingInterval: text('billing_interval').notNull().default('MONTHLY'),
@@ -445,6 +479,7 @@ export const invoices = pgTable(
   (table) => [
     uniqueIndex('idx_invoices_number_unique').on(table.invoiceNumber),
     index('idx_invoices_company_id').on(table.companyId),
+    tenantCompanyIdRlsPolicy(),
   ]
 );
 
@@ -456,7 +491,7 @@ export const paymentTransactions = pgTable(
     invoiceNumber: text('invoice_number').notNull(),
     companyId: text('company_id')
       .notNull()
-      .references(() => companies.id, { onDelete: 'cascade' }),
+      .references(() => companies.id, { onDelete: 'restrict' }),
     companyName: text('company_name').notNull(),
     subscriptionId: text('subscription_id').references(() => subscriptions.id, {
       onDelete: 'set null',
@@ -485,6 +520,7 @@ export const paymentTransactions = pgTable(
     uniqueIndex('idx_payment_tx_reference_unique').on(table.paymentReference),
     index('idx_payment_tx_company_id').on(table.companyId),
     index('idx_payment_tx_status').on(table.status),
+    tenantCompanyIdRlsPolicy(),
   ]
 );
 
@@ -510,7 +546,10 @@ export const paymentAttempts = pgTable(
     errorMessage: text('error_message'),
     attemptedAt: timestamp('attempted_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('idx_payment_attempts_company_sub').on(table.companyId, table.subscriptionId)]
+  (table) => [
+    index('idx_payment_attempts_company_sub').on(table.companyId, table.subscriptionId),
+    tenantCompanyIdRlsPolicy(),
+  ]
 );
 
 export const webhookEvents = pgTable(
@@ -543,10 +582,10 @@ export const subscriptionHistory = pgTable(
     id: text('id').primaryKey(),
     companyId: text('company_id')
       .notNull()
-      .references(() => companies.id, { onDelete: 'cascade' }),
+      .references(() => companies.id, { onDelete: 'restrict' }),
     subscriptionId: text('subscription_id')
       .notNull()
-      .references(() => subscriptions.id, { onDelete: 'cascade' }),
+      .references(() => subscriptions.id, { onDelete: 'restrict' }),
     eventType: text('event_type').notNull(),
     fromPlanId: text('from_plan_id'),
     toPlanId: text('to_plan_id'),
@@ -558,7 +597,10 @@ export const subscriptionHistory = pgTable(
     metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('idx_sub_history_company_created').on(table.companyId, table.createdAt)]
+  (table) => [
+    index('idx_sub_history_company_created').on(table.companyId, table.createdAt),
+    tenantCompanyIdRlsPolicy(),
+  ]
 );
 
 export const ledgerEntries = pgTable(
@@ -568,7 +610,7 @@ export const ledgerEntries = pgTable(
     entryGroupId: text('entry_group_id').notNull(),
     companyId: text('company_id')
       .notNull()
-      .references(() => companies.id, { onDelete: 'cascade' }),
+      .references(() => companies.id, { onDelete: 'restrict' }),
     paymentTransactionId: text('payment_transaction_id').references(() => paymentTransactions.id, {
       onDelete: 'restrict',
     }),
@@ -584,6 +626,7 @@ export const ledgerEntries = pgTable(
   (table) => [
     index('idx_ledger_company_created').on(table.companyId, table.createdAt),
     index('idx_ledger_entry_group').on(table.entryGroupId),
+    tenantCompanyIdRlsPolicy(),
   ]
 );
 
@@ -603,7 +646,10 @@ export const pendingCheckouts = pgTable(
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [uniqueIndex('idx_pending_checkout_token_unique').on(table.tokenHash)]
+  (table) => [
+    uniqueIndex('idx_pending_checkout_token_unique').on(table.tokenHash),
+    tenantCompanyIdRlsPolicy(),
+  ]
 );
 
 export const ownerBankAccounts = pgTable('owner_bank_accounts', {
@@ -642,7 +688,10 @@ export const payoutTransfers = pgTable(
     initiatedAt: text('initiated_at').notNull(),
     settledAt: text('settled_at'),
   },
-  (table) => [index('idx_payout_transfers_company_id').on(table.companyId)]
+  (table) => [
+    index('idx_payout_transfers_company_id').on(table.companyId),
+    tenantCompanyIdRlsPolicy(),
+  ]
 );
 
 export const schemaMigrationsLog = pgTable(
@@ -655,3 +704,44 @@ export const schemaMigrationsLog = pgTable(
   },
   (table) => [uniqueIndex('idx_schema_migrations_name_unique').on(table.migrationName)]
 );
+
+// ============================================================================
+// PERSISTENT MULTI-INSTANCE AUTHENTICATION STATE TABLES (PHASE 1)
+// ============================================================================
+
+export const revokedTokens = pgTable(
+  'revoked_tokens',
+  {
+    jti: text('jti').primaryKey(),
+    userId: text('user_id'),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }).defaultNow().notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (table) => [index('idx_revoked_tokens_expires').on(table.expiresAt)]
+);
+
+export const authRateLimits = pgTable(
+  'auth_rate_limits',
+  {
+    limitKey: text('limit_key').primaryKey(),
+    failureCount: integer('failure_count').notNull().default(0),
+    lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }).defaultNow().notNull(),
+    lockedUntil: timestamp('locked_until', { withTimezone: true }),
+  },
+  (table) => [index('idx_auth_rate_limits_locked_until').on(table.lockedUntil)]
+);
+
+export const ephemeralAuthTokens = pgTable(
+  'ephemeral_auth_tokens',
+  {
+    tokenId: text('token_id').primaryKey(),
+    purpose: text('purpose').notNull(),
+    userId: text('user_id').notNull(),
+    tokenVersion: integer('token_version').notNull().default(1),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    consumedAt: timestamp('consumed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('idx_ephemeral_auth_tokens_expires').on(table.expiresAt)]
+);
+

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import QRCode from 'qrcode';
 import { eq, sql } from 'drizzle-orm';
-import { db, closeDbPool, DatabaseServiceError } from './src/db/index.ts';
+import { db, closeDbPool, DatabaseServiceError, withTenantTransaction } from './src/db/index.ts';
 import { customers, invoices, subscriptions } from './src/db/schema.ts';
 import { bootstrapPostgresAndMigrateFromJson } from './src/db/migrateFromJson.ts';
 import * as repo from './src/db/repository.ts';
@@ -17,10 +17,14 @@ import { adminAuth } from './src/lib/firebase-admin.ts';
 import * as billingEngine from './server/billing/engine.ts';
 import { getPayfastConfig } from './server/billing/payfast.ts';
 import { getPlanAmountCents } from './server/billing/plans.ts';
+import * as authStore from './server/authStore.ts';
 import {
+  assertProductionSecuritySecrets,
+  constantTimeEquals,
   decryptStringCompact,
   encryptStringCompact,
   hashPassword,
+  inspectEncryptedPayloadStatus,
   maskAccountNumber,
   resolvePersistentSessionSecret,
   verifyPassword,
@@ -43,6 +47,7 @@ import {
   VERSION_HISTORY,
 } from './server/version.ts';
 import {
+  atomicWriteTextSync,
   buildPortableBackupEnvelope,
   getDiskStorageMetrics,
   storeUploadedFileSafely,
@@ -83,6 +88,13 @@ import type {
 
 dotenv.config();
 
+const secretValidation = assertProductionSecuritySecrets();
+if (secretValidation.warnings.length > 0 && process.env.NODE_ENV !== 'test') {
+  for (const w of secretValidation.warnings) {
+    console.warn(`[Security Config] ${w}`);
+  }
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_DIR = process.env.DATA_DIR
@@ -101,38 +113,17 @@ const MASTER_OWNER_EMAIL = (process.env.MASTER_OWNER_EMAIL || 'stephentjotjo@gma
 interface AuthedRequest extends Request {
   authUser?: ServerUserRecord;
   authTokenJti?: string;
+  authTokenExp?: number;
 }
 
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 12;
 const CHALLENGE_TTL_MS = 1000 * 60 * 5;
-const MAX_FAILED_AUTH_ATTEMPTS = 5;
-const AUTH_LOCKOUT_MS = 15 * 60 * 1000;
 
-interface AuthAttemptState {
-  count: number;
-  lockedUntil: number;
-}
-
-const authAttempts = new Map<string, AuthAttemptState>();
-const revokedTokenJtis = new Map<string, number>();
-const consumedChallengeJtis = new Map<string, number>();
-
-function pruneExpiringMaps() {
-  const now = Date.now();
-  for (const [jti, exp] of revokedTokenJtis.entries()) {
-    if (exp <= now) revokedTokenJtis.delete(jti);
-  }
-  for (const [jti, exp] of consumedChallengeJtis.entries()) {
-    if (exp <= now) consumedChallengeJtis.delete(jti);
-  }
-  for (const [key, state] of authAttempts.entries()) {
-    if (state.lockedUntil > 0 && state.lockedUntil <= now) {
-      authAttempts.delete(key);
-    }
-  }
-}
-
-setInterval(pruneExpiringMaps, 60_000).unref();
+setInterval(() => {
+  void authStore.pruneExpiredAuthState().catch((err) => {
+    console.warn('[AuthStore] Non-fatal pruning warning:', err);
+  });
+}, 5 * 60_000).unref();
 
 function asyncHandler(
   fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void> | void
@@ -143,10 +134,6 @@ function asyncHandler(
 }
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim();
-  }
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
@@ -163,49 +150,6 @@ function resolveRequestOrigin(req: Request): string {
   return `http://127.0.0.1:${PORT}`;
 }
 
-function checkAuthRateLimit(key: string): { blocked: boolean; retryAfterSec: number } {
-  const state = authAttempts.get(key);
-  if (!state) return { blocked: false, retryAfterSec: 0 };
-  if (state.lockedUntil > Date.now()) {
-    return {
-      blocked: true,
-      retryAfterSec: Math.ceil((state.lockedUntil - Date.now()) / 1000),
-    };
-  }
-  if (state.lockedUntil > 0) {
-    authAttempts.delete(key);
-  }
-  return { blocked: false, retryAfterSec: 0 };
-}
-
-function recordAuthFailure(key: string): {
-  locked: boolean;
-  remainingAttempts: number;
-  retryAfterSec: number;
-} {
-  const cur = authAttempts.get(key) || { count: 0, lockedUntil: 0 };
-  cur.count += 1;
-  if (cur.count >= MAX_FAILED_AUTH_ATTEMPTS) {
-    cur.lockedUntil = Date.now() + AUTH_LOCKOUT_MS;
-    authAttempts.set(key, cur);
-    return {
-      locked: true,
-      remainingAttempts: 0,
-      retryAfterSec: Math.ceil(AUTH_LOCKOUT_MS / 1000),
-    };
-  }
-  authAttempts.set(key, cur);
-  return {
-    locked: false,
-    remainingAttempts: MAX_FAILED_AUTH_ATTEMPTS - cur.count,
-    retryAfterSec: 0,
-  };
-}
-
-function clearAuthFailures(key: string) {
-  authAttempts.delete(key);
-}
-
 function isMasterOwner(user: { email?: string; role?: UserRole } | undefined | null): boolean {
   if (!user) return false;
   return (user.email || '').trim().toLowerCase() === MASTER_OWNER_EMAIL && user.role === 'MASTER';
@@ -215,7 +159,7 @@ function verifyUserLoginPassword(user: ServerUserRecord, candidatePassword: stri
   if (
     user.email.trim().toLowerCase() === MASTER_OWNER_EMAIL &&
     process.env.MASTER_OWNER_PASSWORD &&
-    candidatePassword === process.env.MASTER_OWNER_PASSWORD
+    constantTimeEquals(candidatePassword, process.env.MASTER_OWNER_PASSWORD)
   ) {
     return true;
   }
@@ -249,9 +193,9 @@ function signToken(user: ServerUserRecord): string {
   return `${payload}.${sig}`;
 }
 
-function verifyTokenDetailed(
+async function verifyTokenDetailed(
   token: string
-): { uid: string; tv: number; jti: string; exp: number } | null {
+): Promise<{ uid: string; tv: number; jti: string; exp: number } | null> {
   if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -279,7 +223,7 @@ function verifyTokenDetailed(
     ) {
       return null;
     }
-    if (revokedTokenJtis.has(parsed.jti)) {
+    if (await authStore.isTokenRevoked(parsed.jti)) {
       return null;
     }
     return {
@@ -308,9 +252,9 @@ function signTwoFactorChallenge(userId: string): string {
   return `${payload}.${sig}`;
 }
 
-function verifyTwoFactorChallenge(
+async function verifyTwoFactorChallenge(
   token: string
-): { uid: string; jti: string; exp: number } | null {
+): Promise<{ uid: string; jti: string; exp: number } | null> {
   if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -334,7 +278,7 @@ function verifyTwoFactorChallenge(
       !parsed.jti ||
       !parsed.exp ||
       Date.now() > parsed.exp ||
-      consumedChallengeJtis.has(parsed.jti)
+      (await authStore.isTwoFactorChallengeConsumed(parsed.jti))
     ) {
       return null;
     }
@@ -549,6 +493,7 @@ async function verifyFirebaseIdToken(idToken: string): Promise<{
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ idToken }),
+      signal: AbortSignal.timeout(10_000),
     }
   );
   if (!verifyRes.ok) return null;
@@ -813,16 +758,31 @@ function emitRealtimeUpdate(eventType: string, companyId?: string) {
 }
 
 async function getBillingProfileAndSubForCompany(companyId: string, company: Company) {
-  const [custRows, subRows] = await Promise.all([
-    db.select().from(customers).where(eq(customers.companyId, companyId)),
-    db.select().from(subscriptions).where(eq(subscriptions.companyId, companyId)),
-  ]);
-  const cust = custRows[0] ?? null;
-  const sub = subRows[0] ?? null;
+  const { cust, sub } = await withTenantTransaction(
+    companyId,
+    'getBillingProfileAndSubForCompany',
+    async (tx) => {
+      const [custRows, subRows] = await Promise.all([
+        tx.select().from(customers).where(eq(customers.companyId, companyId)),
+        tx.select().from(subscriptions).where(eq(subscriptions.companyId, companyId)),
+      ]);
+      return {
+        cust: custRows[0] ?? null,
+        sub: subRows[0] ?? null,
+      };
+    }
+  );
+  const billingProfile = repo.mapCustomerAndSubToBillingProfile(cust, sub, company);
+  if (billingProfile && cust?.encryptedBankAccount) {
+    const keyStatus = inspectEncryptedPayloadStatus(cust.encryptedBankAccount, SESSION_SECRET);
+    if (keyStatus.present && !keyStatus.decryptable) {
+      billingProfile.bankReverificationRequired = true;
+    }
+  }
   return {
     cust,
     sub,
-    billingProfile: repo.mapCustomerAndSubToBillingProfile(cust, sub, company),
+    billingProfile,
   };
 }
 
@@ -836,10 +796,9 @@ async function enforceCompanySubscriptionBeforeAccess(companyId: string): Promis
       sessionSecret: SESSION_SECRET,
     });
   } else if (company.billingStatus === 'PAST_DUE') {
-    const subRows = await db
-      .select()
-      .from(subscriptions)
-      .where(eq(subscriptions.companyId, companyId));
+    const subRows = await withTenantTransaction(companyId, 'checkGracePeriodSub', (tx) =>
+      tx.select().from(subscriptions).where(eq(subscriptions.companyId, companyId))
+    );
     const sub = subRows[0];
     if (sub?.gracePeriodEndsAt && sub.gracePeriodEndsAt.getTime() <= Date.now()) {
       await billingEngine.runScheduledRenewalsAndDunningWorkflow({
@@ -853,7 +812,7 @@ async function enforceCompanySubscriptionBeforeAccess(companyId: string): Promis
 const requireAuth = asyncHandler(async (req, res, next) => {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-  const verified = verifyTokenDetailed(token);
+  const verified = await verifyTokenDetailed(token);
   if (!verified) {
     res.status(401).json({ error: 'Authentication required' });
     return;
@@ -882,6 +841,7 @@ const requireAuth = asyncHandler(async (req, res, next) => {
   }
   req.authUser = refreshedUser;
   req.authTokenJti = verified.jti;
+  req.authTokenExp = verified.exp;
   next();
 });
 
@@ -921,25 +881,80 @@ function requireBillingSubscriber(req: AuthedRequest, res: Response, next: NextF
   next();
 }
 
-export async function buildApp(options?: { skipBootstrap?: boolean }) {
+let bootstrapReady = false;
+let bootstrapError: string | null = null;
+let bootstrapPromise: Promise<void> | null = null;
+
+function ensureBootstrapStarted(): Promise<void> {
+  if (bootstrapPromise) return bootstrapPromise;
+  bootstrapPromise = (async () => {
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const migRes = await bootstrapPostgresAndMigrateFromJson({
+          dbFile: DB_FILE,
+          backupsDir: BACKUPS_DIR,
+          masterOwnerEmail: MASTER_OWNER_EMAIL,
+          sessionSecret: SESSION_SECRET,
+        });
+        bootstrapReady = true;
+        bootstrapError = null;
+        console.log(
+          `[CloudSQL] Ready (migratedFromFile=${migRes.migratedFromFile}, companies=${migRes.summaryCounts.companies}, users=${migRes.summaryCounts.users}, templates=${migRes.summaryCounts.templates})`
+        );
+        return;
+      } catch (err) {
+        bootstrapError = err instanceof Error ? err.message : String(err);
+        console.error(`[CloudSQL] Bootstrap attempt ${attempt}/${maxAttempts} failed:`, err);
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, Math.min(3000, attempt * 750)));
+        } else {
+          throw err;
+        }
+      }
+    }
+  })();
+  return bootstrapPromise;
+}
+
+export async function buildApp(options?: { skipBootstrap?: boolean; deferBootstrap?: boolean }) {
   if (!options?.skipBootstrap) {
-    const migRes = await bootstrapPostgresAndMigrateFromJson({
-      dbFile: DB_FILE,
-      backupsDir: BACKUPS_DIR,
-      masterOwnerEmail: MASTER_OWNER_EMAIL,
-      sessionSecret: SESSION_SECRET,
-    });
-    console.log(
-      `[CloudSQL] Ready (migratedFromFile=${migRes.migratedFromFile}, companies=${migRes.summaryCounts.companies}, users=${migRes.summaryCounts.users}, templates=${migRes.summaryCounts.templates})`
-    );
+    const boot = ensureBootstrapStarted();
+    if (!options?.deferBootstrap) {
+      await boot;
+    }
+  } else {
+    bootstrapReady = true;
   }
 
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+  try {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+  } catch (err) {
+    console.warn('[Storage] Directory creation warning:', err);
+  }
 
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  if (!options?.skipBootstrap && options?.deferBootstrap) {
+    app.use('/api', (req, res, next) => {
+      if (req.path === '/health' || req.path.startsWith('/legal/')) {
+        next();
+        return;
+      }
+      ensureBootstrapStarted()
+        .then(() => next())
+        .catch(() => {
+          if (!res.headersSent) {
+            res.status(503).json({
+              error: 'Database service initializing or temporarily unavailable. Please retry shortly.',
+            });
+          }
+        });
+    });
+  }
 
   // PayFast ITN webhook MUST be mounted BEFORE express.json() so raw form body & field ordering stay intact
   app.post(
@@ -1004,6 +1019,12 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('Content-Security-Policy', "object-src 'none'; base-uri 'self'");
+    const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || '').toLowerCase();
+    if (process.env.NODE_ENV === 'production' || protoHeader === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     res.setHeader('X-Copyright', IP_RIGHTS_METADATA.copyrightNotice);
     res.setHeader(
       'X-Rights-Holder',
@@ -1034,10 +1055,22 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
     next(err);
   });
 
-  // Health check
+  // Health check (always responds quickly on PORT for Cloud Run startup probes)
   app.get(
     '/api/health',
     asyncHandler(async (_req, res) => {
+      if (!bootstrapReady) {
+        res.json({
+          ok: true,
+          appVersion: APP_VERSION,
+          schemaVersion: SCHEMA_VERSION,
+          database: bootstrapError ? 'reconnecting' : 'initializing',
+          dbReady: false,
+          uptimeSec: Math.round(process.uptime()),
+          storageHealthy: true,
+        });
+        return;
+      }
       await db.execute(sql`SELECT 1`);
       const counts = await repo.getSystemDiagnosticsCounts();
       res.json({
@@ -1045,6 +1078,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         appVersion: APP_VERSION,
         schemaVersion: SCHEMA_VERSION,
         database: 'cloudsql-postgresql',
+        dbReady: true,
         uptimeSec: Math.round(process.uptime()),
         storageHealthy: true,
         counts,
@@ -1052,20 +1086,47 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
     })
   );
 
+  // Issue short-lived single-use SSE stream ticket so long-lived JWTs never appear in URLs
+  app.post(
+    '/api/events/ticket',
+    requireAuth,
+    asyncHandler(async (req: AuthedRequest, res: Response) => {
+      const user = req.authUser!;
+      const ticket = crypto.randomBytes(24).toString('base64url');
+      await authStore.createSseTicket(ticket, user.id, user.tokenVersion ?? 1, 45_000);
+      res.json({ ticket, expiresInSec: 45 });
+    })
+  );
+
   // Real-time Server-Sent Events stream
   app.get(
     '/api/events/stream',
     asyncHandler(async (req, res) => {
-      const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+      const ticketParam = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
       const header = req.headers.authorization || '';
       const bearerToken = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-      const verified = verifyTokenDetailed(queryToken || bearerToken);
+
+      let verified: { uid: string; tv: number } | null = null;
+      if (ticketParam) {
+        verified = await authStore.consumeSseTicket(ticketParam);
+      } else if (bearerToken) {
+        const detailed = await verifyTokenDetailed(bearerToken);
+        if (detailed) {
+          verified = { uid: detailed.uid, tv: detailed.tv };
+        }
+      }
+
       if (!verified) {
         res.status(401).json({ error: 'Authentication required' });
         return;
       }
       const user = await repo.getUserById(verified.uid);
       if (!user || (user.tokenVersion ?? 1) !== verified.tv || user.status === 'SUSPENDED') {
+        res.status(403).json({ error: 'Access Denied' });
+        return;
+      }
+      const company = await repo.getCompanyById(user.companyId);
+      if (company && company.status === 'SUSPENDED' && !isMasterOwner(user)) {
         res.status(403).json({ error: 'Access Denied' });
         return;
       }
@@ -1117,8 +1178,20 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
-      const limitKey = `login:${getClientIp(req)}:${email}`;
-      const limitStatus = checkAuthRateLimit(limitKey);
+      const clientIp = getClientIp(req);
+      const ipLimitKey = `login-ip:${clientIp}`;
+      const ipLimitStatus = await authStore.checkAuthRateLimit(ipLimitKey);
+      if (ipLimitStatus.blocked) {
+        const mins = Math.ceil(ipLimitStatus.retryAfterSec / 60);
+        res.status(429).json({
+          error: `Too many failed sign-in attempts from this network. Try again in ${mins} minute(s).`,
+          retryAfterSec: ipLimitStatus.retryAfterSec,
+        });
+        return;
+      }
+
+      const limitKey = `login:${clientIp}:${email}`;
+      const limitStatus = await authStore.checkAuthRateLimit(limitKey);
       if (limitStatus.blocked) {
         const mins = Math.ceil(limitStatus.retryAfterSec / 60);
         res.status(429).json({
@@ -1130,7 +1203,8 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
 
       let user = await repo.getUserByEmail(email);
       if (!user) {
-        const fail = recordAuthFailure(limitKey);
+        await authStore.recordAuthFailure(ipLimitKey, 25);
+        const fail = await authStore.recordAuthFailure(limitKey);
         if (fail.locked) {
           const mins = Math.ceil(fail.retryAfterSec / 60);
           res.status(429).json({
@@ -1160,7 +1234,8 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       }
 
       if (!verifyUserLoginPassword(user, password)) {
-        const fail = recordAuthFailure(limitKey);
+        await authStore.recordAuthFailure(ipLimitKey, 25);
+        const fail = await authStore.recordAuthFailure(limitKey);
         if (fail.locked) {
           const mins = Math.ceil(fail.retryAfterSec / 60);
           res.status(429).json({
@@ -1194,7 +1269,8 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
-      clearAuthFailures(limitKey);
+      await authStore.clearAuthFailures(limitKey);
+      await authStore.clearAuthFailures(ipLimitKey);
 
       if (user.twoFactorEnabled && user.twoFactorSecret) {
         const challengeToken = signTwoFactorChallenge(user.id);
@@ -1226,7 +1302,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
-      const challenge = verifyTwoFactorChallenge(challengeToken);
+      const challenge = await verifyTwoFactorChallenge(challengeToken);
       if (!challenge) {
         res
           .status(401)
@@ -1241,7 +1317,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       }
 
       const rateKey = `2fa:${user.id}`;
-      const limitStatus = checkAuthRateLimit(rateKey);
+      const limitStatus = await authStore.checkAuthRateLimit(rateKey);
       if (limitStatus.blocked) {
         const mins = Math.ceil(limitStatus.retryAfterSec / 60);
         res.status(429).json({
@@ -1268,7 +1344,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       }
 
       if (!valid) {
-        const fail = recordAuthFailure(rateKey);
+        const fail = await authStore.recordAuthFailure(rateKey);
         if (fail.locked) {
           res.status(429).json({
             error: 'Too many failed verification codes. Locked for 15 minutes.',
@@ -1282,8 +1358,18 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
-      clearAuthFailures(rateKey);
-      consumedChallengeJtis.set(challenge.jti, challenge.exp);
+      const claimedChallenge = await authStore.consumeTwoFactorChallenge(
+        challenge.jti,
+        user.id,
+        challenge.exp
+      );
+      if (!claimedChallenge) {
+        res
+          .status(401)
+          .json({ error: 'Two-factor challenge expired or already used. Please sign in again.' });
+        return;
+      }
+      await authStore.clearAuthFailures(rateKey);
       user =
         (await repo.updateUser(user.id, {
           lastLoginAt: new Date().toISOString(),
@@ -1302,6 +1388,16 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
   app.post(
     '/api/auth/google',
     asyncHandler(async (req, res) => {
+      const rateKey = `google-auth:${getClientIp(req)}`;
+      const rateCheck = await authStore.checkAuthRateLimit(rateKey);
+      if (rateCheck.blocked) {
+        res.status(429).json({
+          error: `Too many Google authentication attempts. Try again in ${Math.ceil(
+            rateCheck.retryAfterSec / 60
+          )} minute(s).`,
+        });
+        return;
+      }
       const idToken = String(req.body?.idToken || '').trim();
       const portal = req.body?.portal === 'CONTRACTOR' ? 'CONTRACTOR' : 'ADMIN';
       if (!idToken) {
@@ -1313,9 +1409,11 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         const fbUser = await verifyFirebaseIdToken(idToken);
         const email = String(fbUser?.email || '').trim().toLowerCase();
         if (!fbUser || !email || !fbUser.emailVerified) {
+          await authStore.recordAuthFailure(rateKey, 15);
           res.status(401).json({ error: 'Invalid, expired, or unverified Google sign-in token' });
           return;
         }
+        await authStore.clearAuthFailures(rateKey);
 
         let user =
           (fbUser.localId ? await repo.getUserByFirebaseUid(fbUser.localId) : null) ||
@@ -1395,6 +1493,11 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
   );
 
   async function handleOwnerStatusRequest(req: Request, res: Response) {
+    const rateKey = `owner-status:${getClientIp(req)}`;
+    if ((await authStore.checkAuthRateLimit(rateKey)).blocked) {
+      res.status(429).json({ error: 'Too many owner verification probes. Please wait before retrying.' });
+      return;
+    }
     const authHeader = String(req.headers.authorization || '');
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const bodyToken = String((req.body as { idToken?: string } | undefined)?.idToken || '').trim();
@@ -1408,9 +1511,11 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const fbUser = await verifyFirebaseIdToken(idToken);
       const email = String(fbUser?.email || '').trim().toLowerCase();
       if (!fbUser || !fbUser.emailVerified || email !== MASTER_OWNER_EMAIL) {
+        await authStore.recordAuthFailure(rateKey, 20);
         res.json({ isOwner: false });
         return;
       }
+      await authStore.clearAuthFailures(rateKey);
       const ownerUser = await repo.getUserByEmail(MASTER_OWNER_EMAIL);
       res.json({
         isOwner: true,
@@ -1418,6 +1523,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         passwordClaimed: Boolean(ownerUser?.passwordClaimed || process.env.MASTER_OWNER_PASSWORD),
       });
     } catch {
+      await authStore.recordAuthFailure(rateKey, 20);
       res.json({ isOwner: false });
     }
   }
@@ -1432,7 +1538,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const email = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
       const limitKey = `owner-claim:${getClientIp(req)}`;
-      const limitStatus = checkAuthRateLimit(limitKey);
+      const limitStatus = await authStore.checkAuthRateLimit(limitKey);
       if (limitStatus.blocked) {
         res.status(429).json({
           error: `Too many owner verification attempts. Try again in ${Math.ceil(
@@ -1455,7 +1561,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         verifiedEmail !== MASTER_OWNER_EMAIL ||
         (email && email !== MASTER_OWNER_EMAIL)
       ) {
-        recordAuthFailure(limitKey);
+        await authStore.recordAuthFailure(limitKey);
         res.status(403).json({
           error: 'Access Denied: Sign in with your verified Master Owner Google account first.',
         });
@@ -1480,7 +1586,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
-      clearAuthFailures(limitKey);
+      await authStore.clearAuthFailures(limitKey);
       const updated =
         (await repo.updateUser(ownerUser.id, {
           passwordHash: hashPassword(password),
@@ -1505,7 +1611,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
     '/api/auth/subscribe-register',
     asyncHandler(async (req, res) => {
       const rateKey = `subreg:${getClientIp(req)}`;
-      const rateCheck = checkAuthRateLimit(rateKey);
+      const rateCheck = await authStore.checkAuthRateLimit(rateKey);
       if (rateCheck.blocked) {
         res.status(429).json({
           error: `Too many registration attempts. Please try again in ${rateCheck.retryAfterSec} seconds.`,
@@ -1565,7 +1671,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       }
       const existingEmail = await repo.getUserByEmail(email);
       if (email === MASTER_OWNER_EMAIL || existingEmail) {
-        recordAuthFailure(rateKey);
+        await authStore.recordAuthFailure(rateKey);
         res.status(409).json({ error: `Email "${email}" is already registered. Sign in instead.` });
         return;
       }
@@ -1691,16 +1797,21 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         }
       }
 
-      if (!usePayfast && !validatedEftProof) {
+      if (!usePayfast && !bankDetails && !validatedEftProof) {
         res.status(400).json({
           error: pf.live
-            ? 'Complete payment via PayFast Hosted Checkout or provide your South African Bank EFT deposit reference.'
-            : 'PayFast is not configured on this server. Enter your 6–36 character bank EFT deposit reference to register.',
+            ? 'Complete payment via PayFast Hosted Checkout or enter your South African bank account details.'
+            : 'Enter your South African bank account details or a 6–36 character bank EFT deposit reference to register.',
         });
         return;
       }
 
+      const immediateBankLogin = !usePayfast && bankDetails !== null;
       const nowIso = new Date().toISOString();
+      const todayDateStr = nowIso.slice(0, 10);
+      const bankSettlementGraceEndStr = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+        .toISOString()
+        .slice(0, 10);
       const companyId = `comp-${crypto.randomUUID().slice(0, 8)}`;
       const userId = `user-${crypto.randomUUID().slice(0, 8)}`;
       const billingDayOfMonth = Math.min(28, Math.max(1, Math.floor(billingDayRaw || 1)));
@@ -1729,9 +1840,12 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         industry,
         plan,
         billingInterval,
-        billingStatus: 'PENDING_PAYMENT',
-        companyStatus: 'SUSPENDED',
+        billingStatus: immediateBankLogin ? 'TRIAL' : 'PENDING_PAYMENT',
+        companyStatus: immediateBankLogin ? 'ACTIVE' : 'SUSPENDED',
         permanentResidence: false,
+        trialStartedAt: immediateBankLogin ? todayDateStr : null,
+        trialEndsAt: immediateBankLogin ? bankSettlementGraceEndStr : null,
+        trialUsed: immediateBankLogin,
         userId,
         userName: name,
         userEmail: email,
@@ -1770,16 +1884,30 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
           eftProofReference: validatedEftProof,
           reason: usePayfast
             ? `Initial ${plan.name} (${billingInterval}) checkout awaiting verified PayFast ITN.`
-            : `Initial ${plan.name} (${billingInterval}) EFT proof (${validatedEftProof}) awaiting Master confirmation.`,
+            : validatedEftProof
+            ? `Initial ${plan.name} (${billingInterval}) bank mandate (${bankName} ••••${bankDetails?.last4 || ''}, EFT ref ${validatedEftProof}) awaiting settlement confirmation.`
+            : `Initial ${plan.name} (${billingInterval}) SA bank mandate (${bankName} ••••${bankDetails?.last4 || ''}) with immediate 7-day provisional portal access.`,
           sessionSecret: SESSION_SECRET,
         });
 
-        clearAuthFailures(rateKey);
-        emitRealtimeUpdate('subscriber-pending-payment', company.id);
+        await authStore.clearAuthFailures(rateKey);
+        emitRealtimeUpdate(
+          immediateBankLogin ? 'subscriber-registered' : 'subscriber-pending-payment',
+          company.id
+        );
         const ws = await billingEngine.getSubscriptionWorkspaceDetails(company.id);
 
+        let sessionToken: string | undefined;
+        let signedInUser = user;
+        if (immediateBankLogin) {
+          signedInUser = (await repo.updateUser(user.id, { lastLoginAt: nowIso })) || user;
+          sessionToken = signToken(signedInUser);
+        }
+
         res.status(201).json({
-          requiresPaymentVerification: true,
+          requiresPaymentVerification: !immediateBankLogin,
+          autoSignedIn: immediateBankLogin,
+          awaitingSettlementConfirmation: immediateBankLogin,
           gatewayAvailable: Boolean(checkout.checkoutUrl),
           provider: usePayfast ? 'PAYFAST' : 'MANUAL_EFT',
           checkoutUrl: checkout.checkoutUrl,
@@ -1787,8 +1915,9 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
           claimToken: checkout.claimToken,
           pendingMasterVerification: !usePayfast,
           masterSettlementBank: ws.masterSettlementBank,
+          token: sessionToken,
           company,
-          user: sanitizeUser(user),
+          user: sanitizeUser(signedInUser),
           plan,
           billingInterval,
           invoice: checkout.invoice,
@@ -1870,6 +1999,12 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
   app.post(
     '/api/billing/verify-payment',
     asyncHandler(async (req, res) => {
+      const rateKey = `billing-probe:${getClientIp(req)}`;
+      if ((await authStore.checkAuthRateLimit(rateKey)).blocked) {
+        res.status(429).json({ error: 'Too many payment verification attempts. Please wait and try again.' });
+        return;
+      }
+
       const reference = String(
         req.body?.paymentReference || req.body?.reference || ''
       ).trim();
@@ -1882,9 +2017,35 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
 
       const txRow = await repo.getPaymentTransactionByIdOrRef(reference);
       if (!txRow) {
+        await authStore.recordAuthFailure(rateKey, 15);
         res.status(404).json({ error: 'Payment transaction reference not found.' });
         return;
       }
+
+      const claim = claimToken
+        ? await billingEngine.consumePendingCheckoutClaim({
+            rawClaimToken: claimToken,
+            paymentReference: txRow.paymentReference || txRow.id,
+          })
+        : null;
+      const authHeader = req.headers.authorization || '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const verified = await verifyTokenDetailed(bearer);
+      const authUser = verified ? await repo.getUserById(verified.uid) : null;
+      const authorized =
+        Boolean(claim && claim.companyId === txRow.companyId) ||
+        Boolean(
+          authUser &&
+            (authUser.tokenVersion ?? 1) === verified?.tv &&
+            authUser.status !== 'SUSPENDED' &&
+            (isMasterOwner(authUser) || authUser.companyId === txRow.companyId)
+        );
+      if (!authorized) {
+        await authStore.recordAuthFailure(rateKey, 15);
+        res.status(403).json({ error: 'A valid claim token or authorized session is required.' });
+        return;
+      }
+      await authStore.clearAuthFailures(rateKey);
 
       const company = await repo.getCompanyById(txRow.companyId);
       const tx = billingEngine.mapTxRowToBillingTx(txRow);
@@ -1917,18 +2078,12 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
 
       let token: string | undefined;
       let user: UserAccount | undefined;
-      if (claimToken) {
-        const claim = await billingEngine.consumePendingCheckoutClaim({
-          rawClaimToken: claimToken,
-          paymentReference: txRow.paymentReference || txRow.id,
-        });
-        if (claim && claim.companyId === txRow.companyId) {
-          const claimUser = await repo.getUserById(claim.userId);
-          if (claimUser && claimUser.status === 'ACTIVE') {
-            await billingEngine.markCheckoutClaimed(claimToken);
-            token = signToken(claimUser);
-            user = sanitizeUser(claimUser);
-          }
+      if (claim && !claim.claimedAt && claim.companyId === txRow.companyId) {
+        const claimUser = await repo.getUserById(claim.userId);
+        if (claimUser && claimUser.status === 'ACTIVE') {
+          await billingEngine.markCheckoutClaimed(claimToken);
+          token = signToken(claimUser);
+          user = sanitizeUser(claimUser);
         }
       }
 
@@ -1947,6 +2102,12 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
   app.post(
     '/api/billing/check-status',
     asyncHandler(async (req, res) => {
+      const rateKey = `billing-probe:${getClientIp(req)}`;
+      if ((await authStore.checkAuthRateLimit(rateKey)).blocked) {
+        res.status(429).json({ error: 'Too many payment status checks. Please wait and try again.' });
+        return;
+      }
+
       const reference = String(
         req.body?.paymentReference || req.body?.reference || ''
       ).trim();
@@ -1957,9 +2118,36 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       }
       const txRow = await repo.getPaymentTransactionByIdOrRef(reference);
       if (!txRow) {
+        await authStore.recordAuthFailure(rateKey, 15);
         res.status(404).json({ error: 'Payment reference not found.' });
         return;
       }
+
+      const claim = claimToken
+        ? await billingEngine.consumePendingCheckoutClaim({
+            rawClaimToken: claimToken,
+            paymentReference: txRow.paymentReference || txRow.id,
+          })
+        : null;
+      const authHeader = req.headers.authorization || '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const verified = await verifyTokenDetailed(bearer);
+      const authUser = verified ? await repo.getUserById(verified.uid) : null;
+      const authorized =
+        Boolean(claim && claim.companyId === txRow.companyId) ||
+        Boolean(
+          authUser &&
+            (authUser.tokenVersion ?? 1) === verified?.tv &&
+            authUser.status !== 'SUSPENDED' &&
+            (isMasterOwner(authUser) || authUser.companyId === txRow.companyId)
+        );
+      if (!authorized) {
+        await authStore.recordAuthFailure(rateKey, 15);
+        res.status(403).json({ error: 'A valid claim token or authorized session is required.' });
+        return;
+      }
+      await authStore.clearAuthFailures(rateKey);
+
       const company = await repo.getCompanyById(txRow.companyId);
       const tx = billingEngine.mapTxRowToBillingTx(txRow);
       const isPaid =
@@ -1968,18 +2156,12 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
 
       let token: string | undefined;
       let user: UserAccount | undefined;
-      if (isPaid && claimToken) {
-        const claim = await billingEngine.consumePendingCheckoutClaim({
-          rawClaimToken: claimToken,
-          paymentReference: txRow.paymentReference || txRow.id,
-        });
-        if (claim && claim.companyId === txRow.companyId) {
-          const claimUser = await repo.getUserById(claim.userId);
-          if (claimUser && claimUser.status === 'ACTIVE') {
-            await billingEngine.markCheckoutClaimed(claimToken);
-            token = signToken(claimUser);
-            user = sanitizeUser(claimUser);
-          }
+      if (isPaid && claim && !claim.claimedAt && claim.companyId === txRow.companyId) {
+        const claimUser = await repo.getUserById(claim.userId);
+        if (claimUser && claimUser.status === 'ACTIVE') {
+          await billingEngine.markCheckoutClaimed(claimToken);
+          token = signToken(claimUser);
+          user = sanitizeUser(claimUser);
         }
       }
 
@@ -2000,6 +2182,12 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
   app.post(
     '/api/billing/submit-eft-proof',
     asyncHandler(async (req, res) => {
+      const rateKey = `billing-probe:${getClientIp(req)}`;
+      if ((await authStore.checkAuthRateLimit(rateKey)).blocked) {
+        res.status(429).json({ error: 'Too many EFT proof attempts. Please wait before retrying.' });
+        return;
+      }
+
       const paymentReference = String(req.body?.paymentReference || '').trim();
       const claimToken = String(req.body?.claimToken || '').trim();
       const eftProofRaw = String(req.body?.eftProofReference || '').trim();
@@ -2012,6 +2200,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
 
       const txRow = await repo.getPaymentTransactionByIdOrRef(paymentReference);
       if (!txRow) {
+        await authStore.recordAuthFailure(rateKey, 15);
         res.status(404).json({ error: 'Transaction not found.' });
         return;
       }
@@ -2025,15 +2214,20 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         : null;
       const authHeader = req.headers.authorization || '';
       const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const verified = verifyTokenDetailed(bearer);
+      const verified = await verifyTokenDetailed(bearer);
       const authUser = verified ? await repo.getUserById(verified.uid) : null;
       const authorized =
         (claim && claim.companyId === txRow.companyId) ||
-        (authUser && (isMasterOwner(authUser) || authUser.companyId === txRow.companyId));
+        (authUser &&
+          (authUser.tokenVersion ?? 1) === verified?.tv &&
+          authUser.status !== 'SUSPENDED' &&
+          (isMasterOwner(authUser) || authUser.companyId === txRow.companyId));
       if (!authorized) {
+        await authStore.recordAuthFailure(rateKey, 15);
         res.status(403).json({ error: 'Unauthorized to update EFT proof for this payment.' });
         return;
       }
+      await authStore.clearAuthFailures(rateKey);
 
       const updated = await repo.updateTransactionEftProof(
         txRow.id,
@@ -2345,7 +2539,9 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const [company, companyProjects, subRows] = await Promise.all([
         repo.getCompanyById(targetCompanyId),
         repo.listProjects(targetCompanyId),
-        db.select().from(subscriptions).where(eq(subscriptions.companyId, targetCompanyId)),
+        withTenantTransaction(targetCompanyId, 'getSubForPlanChange', (tx) =>
+          tx.select().from(subscriptions).where(eq(subscriptions.companyId, targetCompanyId))
+        ),
       ]);
       if (!company) {
         res.status(404).json({ error: 'Company not found' });
@@ -2392,18 +2588,20 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
           suspensionReason: null,
         });
         if (subRow) {
-          await db
-            .update(subscriptions)
-            .set({
-              planId: targetPlan.id,
-              billingInterval: targetInterval,
-              status: startFreeTrial ? 'TRIAL' : 'ACTIVE',
-              pendingPlanId: null,
-              pendingInterval: null,
-              cancelAtPeriodEnd: false,
-              updatedAt: new Date(),
-            })
-            .where(eq(subscriptions.id, subRow.id));
+          await withTenantTransaction(company.id, 'masterUpdatePlanSubscription', (tx) =>
+            tx
+              .update(subscriptions)
+              .set({
+                planId: targetPlan.id,
+                billingInterval: targetInterval,
+                status: startFreeTrial ? 'TRIAL' : 'ACTIVE',
+                pendingPlanId: null,
+                pendingInterval: null,
+                cancelAtPeriodEnd: false,
+                updatedAt: new Date(),
+              })
+              .where(eq(subscriptions.id, subRow.id))
+          );
         }
         emitRealtimeUpdate('subscription-updated', company.id);
         res.json({ company: updatedCompany, plan: targetPlan, activeSiteCount: activeSites });
@@ -2609,12 +2807,20 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
     res.json({ user: sanitizeUser(req.authUser!) });
   });
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authTokenJti) {
-      revokedTokenJtis.set(req.authTokenJti, Date.now() + TOKEN_TTL_MS);
-    }
-    res.json({ ok: true });
-  });
+  app.post(
+    '/api/auth/logout',
+    requireAuth,
+    asyncHandler(async (req: AuthedRequest, res) => {
+      if (req.authTokenJti) {
+        await authStore.revokeTokenJti(
+          req.authTokenJti,
+          req.authTokenExp ?? Date.now() + TOKEN_TTL_MS,
+          req.authUser?.id ?? null
+        );
+      }
+      res.json({ ok: true });
+    })
+  );
 
   app.post(
     '/api/auth/logout-all',
@@ -2623,7 +2829,11 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const user = req.authUser!;
       await repo.bumpUserTokenVersion(user.id);
       if (req.authTokenJti) {
-        revokedTokenJtis.set(req.authTokenJti, Date.now() + TOKEN_TTL_MS);
+        await authStore.revokeTokenJti(
+          req.authTokenJti,
+          req.authTokenExp ?? Date.now() + TOKEN_TTL_MS,
+          user.id
+        );
       }
       res.json({ ok: true, message: 'All active sessions signed out.' });
     })
@@ -2779,14 +2989,24 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
     requireAuth,
     asyncHandler(async (req, res) => {
       const user = req.authUser!;
-      const incoming = req.body?.snapshot as Record<string, unknown> | undefined;
-      if (!incoming || typeof incoming !== 'object') {
+      const rawBody = req.body as Record<string, unknown> | undefined;
+      const incoming =
+        rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+          ? rawBody.snapshot && typeof rawBody.snapshot === 'object' && !Array.isArray(rawBody.snapshot)
+            ? (rawBody.snapshot as Record<string, unknown>)
+            : rawBody
+          : undefined;
+      if (!incoming) {
         res.status(400).json({ error: 'Valid cloud snapshot object required' });
         return;
       }
       const result = await repo.mergeTenantCloudBackup(user, incoming);
+      const restoredCount = Object.values(result.restoredCounts).reduce(
+        (sum, count) => sum + Number(count || 0),
+        0
+      );
       emitRealtimeUpdate('cloud-restored', user.companyId);
-      res.json({ ok: true, restored: result });
+      res.json({ ok: true, restoredCount, restored: result });
     })
   );
 
@@ -3275,6 +3495,42 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
     })
   );
 
+  function validateUploadedFileMagic(ext: string, buf: Buffer): boolean {
+    if (ext === '.pdf') {
+      return buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+    }
+    if (ext === '.png') {
+      return (
+        buf.length >= 8 &&
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    }
+    if (ext === '.jpg' || ext === '.jpeg') {
+      return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    }
+    if (ext === '.docx' || ext === '.xlsx') {
+      const isZip = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05) && (buf[3] === 0x04 || buf[3] === 0x06);
+      const isOle = buf.length >= 8 && buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0;
+      return isZip || isOle;
+    }
+    if (ext === '.txt' || ext === '.csv') {
+      if (buf.includes(0x00)) return false;
+      const head = buf.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
+      if (head.startsWith('<!doctype html') || head.startsWith('<html') || head.startsWith('<script')) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
   app.post(
     '/api/she/upload',
     requireAuth,
@@ -3287,9 +3543,8 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const projectId = String(req.body?.projectId || '');
       const templateId = String(req.body?.templateId || '');
       const fileName = String(req.body?.fileName || '').trim();
-      const mimeType = String(req.body?.mimeType || 'application/octet-stream');
       const base64Data = String(req.body?.base64Data || '');
-      const expiryDate = req.body?.expiryDate ? String(req.body.expiryDate) : null;
+      const rawExpiryDate = req.body?.expiryDate ? String(req.body.expiryDate).trim() : null;
       const notes = req.body?.notes ? String(req.body.notes).slice(0, 500) : null;
 
       if (!visibleIds.includes(projectId)) {
@@ -3303,6 +3558,12 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
+      if (rawExpiryDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawExpiryDate)) {
+        res.status(400).json({ error: 'Expiry date must use YYYY-MM-DD format' });
+        return;
+      }
+      const expiryDate = rawExpiryDate;
+
       const templates = await repo.listTemplates();
       const tpl = templates.find((t) => t.id === templateId);
       if (!tpl) {
@@ -3310,12 +3571,53 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
+      const targetContractorId =
+        user.role === 'CONTRACTOR'
+          ? user.id
+          : String(req.body?.contractorId || project.assignedContractorIds[0] || '').trim();
+
+      if (!targetContractorId) {
+        res.status(400).json({ error: 'Target Registered User is required for upload' });
+        return;
+      }
+      if (user.role !== 'CONTRACTOR' && !project.assignedContractorIds.includes(targetContractorId)) {
+        res.status(403).json({
+          error: 'Target Registered User is not assigned to this project.',
+        });
+        return;
+      }
+
+      const allocatedIds = await repo.getAllocationTemplateIds(
+        projectId,
+        targetContractorId,
+        project.companyId
+      );
+      if (!allocatedIds || !allocatedIds.includes(templateId)) {
+        res.status(403).json({
+          error:
+            'This statutory requirement has not been allocated to this Registered User for this project.',
+        });
+        return;
+      }
+
       const allowedExts = ['.pdf', '.jpg', '.jpeg', '.png', '.docx', '.xlsx', '.txt', '.csv'];
       const ext = path.extname(fileName).toLowerCase();
       if (!fileName || !allowedExts.includes(ext)) {
-        res.status(400).json({ error: 'Allowed file types: PDF, JPG, PNG, DOCX, XLSX' });
+        res.status(400).json({ error: 'Allowed file types: PDF, JPG, PNG, DOCX, XLSX, TXT, CSV' });
         return;
       }
+
+      const SAFE_MIME_BY_EXT: Record<string, string> = {
+        '.pdf': 'application/pdf',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.png': 'image/png',
+        '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        '.txt': 'text/plain; charset=utf-8',
+        '.csv': 'text/csv; charset=utf-8',
+      };
+      const safeMimeType = SAFE_MIME_BY_EXT[ext] || 'application/octet-stream';
 
       const cleanedBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
       const fileBuffer = Buffer.from(cleanedBase64, 'base64');
@@ -3324,12 +3626,19 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
-      const existingStoredFiles = await repo.listStoredFiles();
+      if (!validateUploadedFileMagic(ext, fileBuffer)) {
+        res.status(400).json({
+          error: `Uploaded file contents do not match expected ${ext.toUpperCase()} file signature.`,
+        });
+        return;
+      }
+
+      const existingStoredFiles = await repo.listStoredFiles(project.companyId);
       const { meta: storedMeta, deduplicated } = storeUploadedFileSafely({
         uploadsDir: UPLOADS_DIR,
         existingStoredFiles,
         originalName: fileName,
-        mimeType,
+        mimeType: safeMimeType,
         ext,
         fileBuffer,
       });
@@ -3339,20 +3648,6 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         companyId: project.companyId,
       };
       await repo.insertStoredFile(savedFileMeta);
-
-      const targetContractorId =
-        user.role === 'CONTRACTOR'
-          ? user.id
-          : String(req.body?.contractorId || project.assignedContractorIds[0] || '');
-
-      const allocatedIds = await repo.getAllocationTemplateIds(projectId, targetContractorId);
-      if (!allocatedIds || !allocatedIds.includes(templateId)) {
-        res.status(403).json({
-          error:
-            'This statutory requirement has not been allocated to this Registered User for this project.',
-        });
-        return;
-      }
 
       const nextStatus: SheItemStatus =
         user.role === 'CONTRACTOR' ? 'PENDING_APPROVAL' : 'COMPLETE';
@@ -3366,7 +3661,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         expiryDate:
           expiryDate || (tpl.defaultValidityDays ? addDaysIso(tpl.defaultValidityDays) : null),
         fileName: path.basename(fileName),
-        fileMime: mimeType,
+        fileMime: safeMimeType,
         fileSize: fileBuffer.length,
         storedFileId: savedFileMeta.id,
         uploadedBy: user.id,
@@ -3409,9 +3704,15 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       }
 
       if (user.role !== 'MASTER') {
+        if (user.role === 'ADMIN' && meta.companyId && meta.companyId !== user.companyId) {
+          res.status(403).json({ error: 'Access Denied: file belongs to another company' });
+          return;
+        }
         const [allProjects, allRecords] = await Promise.all([
           repo.listProjects(user.role === 'ADMIN' ? user.companyId : undefined),
-          repo.listSheRecords(),
+          repo.listSheRecords(
+            user.role === 'ADMIN' ? { companyId: user.companyId } : { contractorId: user.id }
+          ),
         ]);
         const visibleIds = getVisibleProjectIds(user, allProjects, true);
         const linkedRecords = allRecords.filter((r) => r.storedFileId === storedFileId);
@@ -3434,11 +3735,26 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
       const inline = req.query.inline === '1';
+      const fileExt = path.extname(meta.diskName || meta.originalName).toLowerCase();
+      const SAFE_SERVE_MIME: Record<string, string> = {
+        '.pdf': 'application/pdf',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.png': 'image/png',
+        '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        '.txt': 'text/plain; charset=utf-8',
+        '.csv': 'text/csv; charset=utf-8',
+      };
+      const resolvedMime = SAFE_SERVE_MIME[fileExt] || 'application/octet-stream';
+      const canInline = ['.pdf', '.jpg', '.jpeg', '.png', '.txt', '.csv'].includes(fileExt);
       const safeName = path.basename(meta.originalName).replace(/["\r\n]/g, '_');
-      res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.setHeader('Content-Type', resolvedMime);
       res.setHeader(
         'Content-Disposition',
-        `${inline ? 'inline' : 'attachment'}; filename="${safeName}"`
+        `${inline && canInline ? 'inline' : 'attachment'}; filename="${safeName}"`
       );
       res.sendFile(resolvedPath);
     })
@@ -3478,11 +3794,26 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
           const resolvedPath = path.resolve(UPLOADS_DIR, meta.diskName);
           if (resolvedPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolvedPath)) {
             const inline = req.query.inline === '1';
+            const fileExt = path.extname(meta.diskName || meta.originalName).toLowerCase();
+            const SAFE_SERVE_MIME: Record<string, string> = {
+              '.pdf': 'application/pdf',
+              '.jpg': 'image/jpeg',
+              '.jpeg': 'image/jpeg',
+              '.png': 'image/png',
+              '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+              '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+              '.txt': 'text/plain; charset=utf-8',
+              '.csv': 'text/csv; charset=utf-8',
+            };
+            const resolvedMime = SAFE_SERVE_MIME[fileExt] || 'application/octet-stream';
+            const canInline = ['.pdf', '.jpg', '.jpeg', '.png', '.txt', '.csv'].includes(fileExt);
             const safeName = path.basename(meta.originalName).replace(/["\r\n]/g, '_');
-            res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+            res.setHeader('Content-Type', resolvedMime);
             res.setHeader(
               'Content-Disposition',
-              `${inline ? 'inline' : 'attachment'}; filename="${safeName}"`
+              `${inline && canInline ? 'inline' : 'attachment'}; filename="${safeName}"`
             );
             res.sendFile(resolvedPath);
             return;
@@ -3754,16 +4085,21 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const usersOut = (
         user.role === 'MASTER'
           ? allUsers
-          : allUsers.filter(
-              (u) =>
-                u.companyId === user.companyId ||
-                (u.role === 'CONTRACTOR' &&
-                  visibleProjectsList.some(
-                    (p) =>
-                      p.assignedContractorIds.includes(u.id) ||
-                      u.assignedProjectIds.includes(p.id)
-                  ))
-            )
+          : allUsers
+              .filter(
+                (u) =>
+                  u.companyId === user.companyId ||
+                  (u.role === 'CONTRACTOR' &&
+                    visibleProjectsList.some(
+                      (p) =>
+                        p.assignedContractorIds.includes(u.id) ||
+                        u.assignedProjectIds.includes(p.id)
+                    ))
+              )
+              .map((u) => ({
+                ...u,
+                assignedProjectIds: u.assignedProjectIds.filter((pid) => visibleIdSet.has(pid)),
+              }))
       ).map(sanitizeUser);
 
       const allAllocatedItemsNested = await Promise.all(
@@ -3850,7 +4186,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
       const [allocatedTemplateIds, templates] = await Promise.all([
-        repo.getAllocationTemplateIds(projectId, contractorId),
+        repo.getAllocationTemplateIds(projectId, contractorId, project.companyId),
         repo.listTemplates(),
       ]);
       res.json({
@@ -3945,9 +4281,6 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const code = String(req.body?.code || '').trim();
       const location = String(req.body?.location || '').trim();
       const clientName = String(req.body?.clientName || '').trim();
-      const assignedContractorIds = Array.isArray(req.body?.assignedContractorIds)
-        ? req.body.assignedContractorIds.map(String)
-        : [];
 
       if (!name || !code) {
         res.status(400).json({ error: 'Project name and code are required' });
@@ -3982,6 +4315,28 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         return;
       }
 
+      const requestedContractorIds: string[] = Array.isArray(req.body?.assignedContractorIds)
+        ? Array.from(
+            new Set<string>(
+              req.body.assignedContractorIds
+                .map((id: unknown) => String(id).trim())
+                .filter(Boolean)
+            )
+          )
+        : [];
+      const companyUsers = await repo.listUsers(companyId);
+      const validCompanyContractorIds = new Set(
+        companyUsers
+          .filter((u) => u.role === 'CONTRACTOR' && u.companyId === companyId)
+          .map((u) => u.id)
+      );
+      if (requestedContractorIds.some((cid) => !validCompanyContractorIds.has(cid))) {
+        res.status(403).json({
+          error: 'Access Denied: assigned users must belong to the target company.',
+        });
+        return;
+      }
+
       const newProj: Project = {
         id: `proj-${crypto.randomUUID().slice(0, 8)}`,
         companyId,
@@ -3991,7 +4346,7 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
         clientName: clientName || 'Principal Client',
         startDate: todayIso(),
         endDate: addDaysIso(365),
-        assignedContractorIds,
+        assignedContractorIds: requestedContractorIds,
         status: 'ACTIVE',
       };
       const created = await repo.createProject(newProj);
@@ -4192,9 +4547,23 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
           await repo.assignContractorToProject(proj.id, proj.companyId, existingUser.id);
         }
         const refreshed = (await repo.getUserById(existingUser.id)) || existingUser;
+        const companyProjIds = new Set(
+          (await repo.listProjects(user.role === 'ADMIN' ? user.companyId : undefined)).map(
+            (p) => p.id
+          )
+        );
+        const scopedRefreshed =
+          user.role === 'ADMIN'
+            ? {
+                ...refreshed,
+                assignedProjectIds: refreshed.assignedProjectIds.filter((pid) =>
+                  companyProjIds.has(pid)
+                ),
+              }
+            : refreshed;
         emitRealtimeUpdate('contractor-projects-updated', targetCompanyId);
         res.status(200).json({
-          user: sanitizeUser(refreshed),
+          user: sanitizeUser(scopedRefreshed),
           grantedExistingUser: true,
           grantedProjectIds: validProjects.map((p) => p.id),
           newlyAddedProjectIds,
@@ -4749,16 +5118,19 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
           res.status(400).json({ error: 'Valid package is required' });
           return;
         }
+        const targetCompanyId = company.id;
         company =
-          (await repo.updateCompany(company.id, {
+          (await repo.updateCompany(targetCompanyId, {
             subscriptionPlan: plan.id,
             maxSites: plan.maxSites,
             monthlyPrice: plan.monthlyPrice,
           })) || company;
-        await db
-          .update(subscriptions)
-          .set({ planId: plan.id, updatedAt: new Date() })
-          .where(eq(subscriptions.companyId, company.id));
+        await withTenantTransaction(targetCompanyId, 'masterUpdateCompanyPlanSub', (tx) =>
+          tx
+            .update(subscriptions)
+            .set({ planId: plan.id, updatedAt: new Date() })
+            .where(eq(subscriptions.companyId, targetCompanyId))
+        );
       }
 
       const requestedBilling = String(req.body?.billingStatus || '');
@@ -4784,15 +5156,17 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
             autoSuspendedForNonPayment: false,
             suspensionReason: null,
           });
-          await db
-            .update(subscriptions)
-            .set({
-              status: 'ACTIVE',
-              cancelAtPeriodEnd: false,
-              gracePeriodEndsAt: null,
-              updatedAt: new Date(),
-            })
-            .where(eq(subscriptions.companyId, company.id));
+          await withTenantTransaction(company.id, 'masterActivateSubscription', (tx) =>
+            tx
+              .update(subscriptions)
+              .set({
+                status: 'ACTIVE',
+                cancelAtPeriodEnd: false,
+                gracePeriodEndsAt: null,
+                updatedAt: new Date(),
+              })
+              .where(eq(subscriptions.companyId, company.id))
+          );
         } else if (requestedBilling === 'TRIAL') {
           await repo.updateCompany(company.id, {
             status: 'ACTIVE',
@@ -5110,12 +5484,22 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const envelope = buildPortableBackupEnvelope(snapshot, reason);
       fs.mkdirSync(BACKUPS_DIR, { recursive: true });
       const fileName = `cloudsql-export-${new Date().toISOString().replace(/[:.]/g, '-')}-${reason}.json`;
-      fs.writeFileSync(path.join(BACKUPS_DIR, fileName), JSON.stringify(envelope, null, 2), 'utf8');
+      const targetPath = path.resolve(BACKUPS_DIR, fileName);
+      if (!targetPath.startsWith(BACKUPS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid backup destination path.' });
+        return;
+      }
+      atomicWriteTextSync(targetPath, JSON.stringify(envelope, null, 2));
       res.status(201).json({
         ok: true,
         fileName,
         checksumSha256: envelope.checksumSha256,
         exportedAt: envelope.exportedAt,
+        snapshot: {
+          fileName,
+          checksumSha256: envelope.checksumSha256,
+          exportedAt: envelope.exportedAt,
+        },
       });
     })
   );
@@ -5328,8 +5712,16 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
       const submittedTime = /^\d{2}:\d{2}$/.test(rawTime)
         ? rawTime
         : new Date().toISOString().slice(11, 16);
-      if (!proj || hoursWorked <= 0) {
-        res.status(400).json({ error: 'Valid project and positive hours required' });
+      if (
+        !proj ||
+        !Number.isFinite(hoursWorked) ||
+        hoursWorked <= 0 ||
+        hoursWorked > 1_000_000 ||
+        !Number.isFinite(headcount) ||
+        headcount < 1 ||
+        headcount > 100_000
+      ) {
+        res.status(400).json({ error: 'Valid project, hours (1–1,000,000), and headcount (1–100,000) required' });
         return;
       }
       const log = await repo.insertWorkHours({
@@ -5442,17 +5834,18 @@ export async function buildApp(options?: { skipBootstrap?: boolean }) {
 }
 
 async function startServer() {
-  const app = await buildApp();
+  const app = await buildApp({ deferBootstrap: true });
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
+    const hmrEnabled = process.env.DISABLE_HMR !== 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         allowedHosts: true,
-        ws: { server: httpServer },
-        hmr: process.env.DISABLE_HMR !== 'true' ? { server: httpServer } : false,
+        hmr: hmrEnabled,
+        ws: hmrEnabled ? { server: httpServer } : false,
       },
       appType: 'spa',
     });
@@ -5492,6 +5885,7 @@ async function startServer() {
 
   const safeRunBilling = async () => {
     try {
+      await ensureBootstrapStarted();
       await billingEngine.runScheduledRenewalsAndDunningWorkflow({
         sessionSecret: SESSION_SECRET,
       });
@@ -5500,17 +5894,14 @@ async function startServer() {
       console.error('[Billing Cycle Guard]', err);
     }
   };
-  void safeRunBilling();
-  const billingTimer = setInterval(() => {
-    void safeRunBilling();
-  }, 5 * 60 * 1000);
 
+  let billingTimer: ReturnType<typeof setInterval> | null = null;
   let shuttingDown = false;
   const gracefulShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Server] Received ${signal}. Closing SSE streams & Cloud SQL pool...`);
-    clearInterval(billingTimer);
+    if (billingTimer) clearInterval(billingTimer);
     for (const client of sseClients) {
       try {
         client.res.end();
@@ -5534,6 +5925,10 @@ async function startServer() {
     console.log(
       `THOR_ISO ESH server v${APP_VERSION} (schema v${SCHEMA_VERSION}) + Cloud SQL PostgreSQL running on http://0.0.0.0:${PORT}`
     );
+    void safeRunBilling();
+    billingTimer = setInterval(() => {
+      void safeRunBilling();
+    }, 5 * 60 * 1000);
   });
 }
 

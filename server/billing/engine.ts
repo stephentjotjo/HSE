@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { db, withTenantTransaction } from '../../src/db/index.ts';
+import { db, withPlatformTransaction, withTenantTransaction } from '../../src/db/index.ts';
 import {
   companies,
   customers,
@@ -504,7 +504,7 @@ export async function finalizePaymentTransactionAcid(params: {
 }> {
   const plansMap = await getPlansMapFromDb();
 
-  return db.transaction(async (tx) => {
+  return withPlatformTransaction('finalizePaymentTransactionAcid', async (tx) => {
     const foundRows = await tx
       .select()
       .from(paymentTransactions)
@@ -517,7 +517,7 @@ export async function finalizePaymentTransactionAcid(params: {
     }
 
     await tx.execute(
-      sql`SELECT set_config('app.current_company_id', ${txRecord.companyId}, true)`
+      sql`SELECT set_config('app.platform_bypass', '', true), set_config('app.current_company_id', ${txRecord.companyId}, true)`
     );
     await tx.execute(
       sql`SELECT id FROM payment_transactions WHERE id = ${txRecord.id} FOR UPDATE`
@@ -894,10 +894,12 @@ export async function handlePayfastItnWebhook(params: {
     return { ok: false, statusCode: 400, reason: 'Missing m_payment_id.' };
   }
 
-  const txRows = await db
-    .select()
-    .from(paymentTransactions)
-    .where(eq(paymentTransactions.paymentReference, paymentReference));
+  const txRows = await withPlatformTransaction('payfastItnLookupTx', (tx) =>
+    tx
+      .select()
+      .from(paymentTransactions)
+      .where(eq(paymentTransactions.paymentReference, paymentReference))
+  );
   const pendingTx = txRows[0];
   if (!pendingTx) {
     await db
@@ -987,7 +989,7 @@ export async function markTransactionFailedAndHandleGrace(params: {
   reason: string;
   gatewayResponseCode?: string;
 }): Promise<void> {
-  await db.transaction(async (tx) => {
+  await withPlatformTransaction('markTransactionFailedAndHandleGrace', async (tx) => {
     const rows = await tx
       .select()
       .from(paymentTransactions)
@@ -996,7 +998,7 @@ export async function markTransactionFailedAndHandleGrace(params: {
     if (!current || current.status === 'PAID') return;
 
     await tx.execute(
-      sql`SELECT set_config('app.current_company_id', ${current.companyId}, true)`
+      sql`SELECT set_config('app.platform_bypass', '', true), set_config('app.current_company_id', ${current.companyId}, true)`
     );
 
     if (current.status === 'PENDING_VERIFICATION') {
@@ -1190,11 +1192,12 @@ export async function runScheduledRenewalsAndDunningWorkflow(params: {
   const plansMap = await getPlansMapFromDb();
 
   const subQuery = params.targetCompanyId
-    ? await db
-        .select()
-        .from(subscriptions)
-        .where(eq(subscriptions.companyId, params.targetCompanyId))
-    : await db.select().from(subscriptions);
+    ? await withTenantTransaction(params.targetCompanyId, 'listSubscriptionsForDunning', (tx) =>
+        tx.select().from(subscriptions).where(eq(subscriptions.companyId, params.targetCompanyId!))
+      )
+    : await withPlatformTransaction('listAllSubscriptionsForDunning', (tx) =>
+        tx.select().from(subscriptions)
+      );
 
   let renewedCount = 0;
   let pastDueCount = 0;
@@ -1208,7 +1211,9 @@ export async function runScheduledRenewalsAndDunningWorkflow(params: {
       continue;
     }
 
-    const compRows = await db.select().from(companies).where(eq(companies.id, sub.companyId));
+    const compRows = await withTenantTransaction(sub.companyId, 'getCompanyForDunning', (tx) =>
+      tx.select().from(companies).where(eq(companies.id, sub.companyId))
+    );
     const company = compRows[0];
     if (!company) continue;
 
@@ -1259,7 +1264,7 @@ export async function runScheduledRenewalsAndDunningWorkflow(params: {
       effectiveInterval = (sub.pendingInterval as BillingInterval) || effectiveInterval;
       const targetPlan = plansMap[effectivePlanId];
       if (targetPlan) {
-        await db.transaction(async (tx) => {
+        await withTenantTransaction(company.id, 'applyScheduledDowngrade', async (tx) => {
           await tx
             .update(subscriptions)
             .set({
@@ -1307,10 +1312,9 @@ export async function runScheduledRenewalsAndDunningWorkflow(params: {
         .toUpperCase()}`;
 
       // Create OPEN invoice + pending tx before charging
-      const custRows = await db
-        .select()
-        .from(customers)
-        .where(eq(customers.companyId, company.id));
+      const custRows = await withTenantTransaction(company.id, 'getCustomerForRenewal', (tx) =>
+        tx.select().from(customers).where(eq(customers.companyId, company.id))
+      );
       const billingEmail = custRows[0]?.billingEmail || 'billing@thor-iso.co.za';
       const checkout = await createCheckoutForCompany({
         companyId: company.id,
@@ -1357,10 +1361,12 @@ export async function runScheduledRenewalsAndDunningWorkflow(params: {
       if (sub.status === 'PAST_DUE') {
         const nextRetryCount = (sub.retryCount ?? 1) + 1;
         const nextRetryAt = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
-        await db
-          .update(subscriptions)
-          .set({ retryCount: nextRetryCount, nextRetryAt, updatedAt: now })
-          .where(eq(subscriptions.id, sub.id));
+        await withTenantTransaction(sub.companyId, 'bumpRenewalRetryCount', (tx) =>
+          tx
+            .update(subscriptions)
+            .set({ retryCount: nextRetryCount, nextRetryAt, updatedAt: now })
+            .where(eq(subscriptions.id, sub.id))
+        );
       }
       continue;
     }
@@ -1369,7 +1375,7 @@ export async function runScheduledRenewalsAndDunningWorkflow(params: {
     if (sub.status === 'ACTIVE' || sub.status === 'TRIAL') {
       const graceEnd = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
       const nextRetry = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
-      await db.transaction(async (tx) => {
+      await withTenantTransaction(company.id, 'enterRenewalGracePeriod', async (tx) => {
         await tx
           .update(subscriptions)
           .set({
@@ -1408,10 +1414,12 @@ export async function runScheduledRenewalsAndDunningWorkflow(params: {
     } else if (sub.status === 'PAST_DUE') {
       const nextRetryCount = (sub.retryCount ?? 1) + 1;
       const nextRetryAt = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
-      await db
-        .update(subscriptions)
-        .set({ retryCount: nextRetryCount, nextRetryAt, updatedAt: now })
-        .where(eq(subscriptions.id, sub.id));
+      await withTenantTransaction(sub.companyId, 'bumpPastDueRetryCount', (tx) =>
+        tx
+          .update(subscriptions)
+          .set({ retryCount: nextRetryCount, nextRetryAt, updatedAt: now })
+          .where(eq(subscriptions.id, sub.id))
+      );
       pastDueCount += 1;
     }
   }
@@ -1503,7 +1511,7 @@ export async function settlePendingPayoutsInDb(): Promise<{
   settledCount: number;
   settledAmount: number;
 }> {
-  return db.transaction(async (tx) => {
+  return withPlatformTransaction('settlePendingPayoutsInDb', async (tx) => {
     const bankRows = await tx.select().from(ownerBankAccounts);
     const bank = bankRows[0];
     if (!bank || !bank.autoTransferEnabled) {
@@ -1540,32 +1548,44 @@ export async function settlePendingPayoutsInDb(): Promise<{
 }
 
 export async function getSubscriptionWorkspaceDetails(companyId: string) {
-  const [compRows, subRows, custRows, invRows, txRows, histRows] = await Promise.all([
-    db.select().from(companies).where(eq(companies.id, companyId)),
-    db.select().from(subscriptions).where(eq(subscriptions.companyId, companyId)),
-    db.select().from(customers).where(eq(customers.companyId, companyId)),
-    db
-      .select()
-      .from(invoices)
-      .where(eq(invoices.companyId, companyId))
-      .orderBy(desc(invoices.createdAt))
-      .limit(30),
-    db
-      .select()
-      .from(paymentTransactions)
-      .where(eq(paymentTransactions.companyId, companyId))
-      .orderBy(desc(paymentTransactions.createdAt))
-      .limit(30),
-    db
-      .select()
-      .from(subscriptionHistory)
-      .where(eq(subscriptionHistory.companyId, companyId))
-      .orderBy(desc(subscriptionHistory.createdAt))
-      .limit(30),
-  ]);
+  const { compRows, subRows, custRows, invRows, txRows, histRows, bankRows } =
+    await withTenantTransaction(companyId, 'getSubscriptionWorkspaceDetails', async (tx) => {
+      const [compR, subR, custR, invR, txR, histR, bankR] = await Promise.all([
+        tx.select().from(companies).where(eq(companies.id, companyId)),
+        tx.select().from(subscriptions).where(eq(subscriptions.companyId, companyId)),
+        tx.select().from(customers).where(eq(customers.companyId, companyId)),
+        tx
+          .select()
+          .from(invoices)
+          .where(eq(invoices.companyId, companyId))
+          .orderBy(desc(invoices.createdAt))
+          .limit(30),
+        tx
+          .select()
+          .from(paymentTransactions)
+          .where(eq(paymentTransactions.companyId, companyId))
+          .orderBy(desc(paymentTransactions.createdAt))
+          .limit(30),
+        tx
+          .select()
+          .from(subscriptionHistory)
+          .where(eq(subscriptionHistory.companyId, companyId))
+          .orderBy(desc(subscriptionHistory.createdAt))
+          .limit(30),
+        tx.select().from(ownerBankAccounts),
+      ]);
+      return {
+        compRows: compR,
+        subRows: subR,
+        custRows: custR,
+        invRows: invR,
+        txRows: txR,
+        histRows: histR,
+        bankRows: bankR,
+      };
+    });
 
   const pf = getPayfastConfig();
-  const bankRows = await db.select().from(ownerBankAccounts);
   const bank = bankRows[0] ?? null;
 
   return {
@@ -1618,30 +1638,34 @@ export function decryptStoredPayfastToken(
 export async function consumePendingCheckoutClaim(params: {
   rawClaimToken: string;
   paymentReference: string;
-}): Promise<{ companyId: string; userId: string } | null> {
+}): Promise<{ companyId: string; userId: string; claimedAt: Date | null } | null> {
   const tokenHash = hashCheckoutToken(params.rawClaimToken);
-  const rows = await db
-    .select()
-    .from(pendingCheckouts)
-    .where(
-      and(
-        eq(pendingCheckouts.tokenHash, tokenHash),
-        eq(pendingCheckouts.paymentReference, params.paymentReference)
+  const rows = await withPlatformTransaction('consumePendingCheckoutClaim', (tx) =>
+    tx
+      .select()
+      .from(pendingCheckouts)
+      .where(
+        and(
+          eq(pendingCheckouts.tokenHash, tokenHash),
+          eq(pendingCheckouts.paymentReference, params.paymentReference)
+        )
       )
-    );
+  );
   const row = rows[0];
   if (!row || row.expiresAt.getTime() < Date.now()) {
     return null;
   }
-  return { companyId: row.companyId, userId: row.userId };
+  return { companyId: row.companyId, userId: row.userId, claimedAt: row.claimedAt ?? null };
 }
 
 export async function markCheckoutClaimed(rawClaimToken: string): Promise<void> {
   const tokenHash = hashCheckoutToken(rawClaimToken);
-  await db
-    .update(pendingCheckouts)
-    .set({ claimedAt: new Date() })
-    .where(and(eq(pendingCheckouts.tokenHash, tokenHash), sql`${pendingCheckouts.claimedAt} IS NULL`));
+  await withPlatformTransaction('markCheckoutClaimed', (tx) =>
+    tx
+      .update(pendingCheckouts)
+      .set({ claimedAt: new Date() })
+      .where(and(eq(pendingCheckouts.tokenHash, tokenHash), sql`${pendingCheckouts.claimedAt} IS NULL`))
+  );
 }
 
 export function computeUpgradeChargeCents(params: {
@@ -1662,22 +1686,29 @@ export function computeUpgradeChargeCents(params: {
 }
 
 export async function getInvoiceReceiptData(invoiceIdOrNumber: string, companyId?: string) {
-  const rows = await db
-    .select()
-    .from(invoices)
-    .where(
-      sql`(${invoices.id} = ${invoiceIdOrNumber} OR ${invoices.invoiceNumber} = ${invoiceIdOrNumber})`
-    );
-  const inv = rows[0];
-  if (!inv) return null;
-  if (companyId && inv.companyId !== companyId) return null;
+  const queryFn = async (tx: Parameters<Parameters<typeof withPlatformTransaction>[1]>[0]) => {
+    const rows = await tx
+      .select()
+      .from(invoices)
+      .where(
+        sql`(${invoices.id} = ${invoiceIdOrNumber} OR ${invoices.invoiceNumber} = ${invoiceIdOrNumber})`
+      );
+    const inv = rows[0];
+    if (!inv) return null;
+    if (companyId && inv.companyId !== companyId) return null;
 
-  const [compRows, custRows] = await Promise.all([
-    db.select().from(companies).where(eq(companies.id, inv.companyId)),
-    db.select().from(customers).where(eq(customers.companyId, inv.companyId)),
-  ]);
-  const comp = compRows[0];
-  const cust = custRows[0];
+    const [compRows, custRows] = await Promise.all([
+      tx.select().from(companies).where(eq(companies.id, inv.companyId)),
+      tx.select().from(customers).where(eq(customers.companyId, inv.companyId)),
+    ]);
+    return { inv, comp: compRows[0], cust: custRows[0] };
+  };
+
+  const result = companyId
+    ? await withTenantTransaction(companyId, 'getInvoiceReceiptData', queryFn)
+    : await withPlatformTransaction('getInvoiceReceiptData', queryFn);
+  if (!result) return null;
+  const { inv, comp, cust } = result;
 
   const lines = [
     '================================================================',
